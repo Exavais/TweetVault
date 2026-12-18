@@ -6,6 +6,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import zlib
 from pathlib import Path
@@ -341,19 +342,22 @@ class TweetVaultAPITestCase(unittest.TestCase):
         sp2 = self.client.patch(f"/api/media/{img['id']}/spoiler")
         self.assertTrue(sp2.json()["spoiler"])
 
-        # Fill up to 4 media, then verify 5th is rejected
-        for idx in range(2):
+        # Fill up to MAX_MEDIA_PER_ARCHIVE (20) media, then verify the 21st is rejected
+        max_media = self.config_mod.MAX_MEDIA_PER_ARCHIVE
+        self.assertEqual(max_media, 20)
+        tiny_png = make_png_bytes(10, 10)
+        for idx in range(max_media - 2):
             r = self.client.post(
                 f"/api/archives/{aid}/media/upload",
-                files={"file": (f"extra_{idx}.png", make_png_bytes(10, 10), "image/png")},
+                files={"file": (f"extra_{idx}.png", tiny_png, "image/png")},
             )
             self.assertEqual(r.status_code, 200)
 
-        fifth = self.client.post(
+        over_limit = self.client.post(
             f"/api/archives/{aid}/media/upload",
-            files={"file": ("fifth.png", make_png_bytes(10, 10), "image/png")},
+            files={"file": ("over_limit.png", tiny_png, "image/png")},
         )
-        self.assertEqual(fifth.status_code, 400)
+        self.assertEqual(over_limit.status_code, 400)
 
         # Delete archive removes media file from disk
         del_resp = self.client.delete(f"/api/archives/{aid}")
@@ -548,6 +552,178 @@ class TweetVaultAPITestCase(unittest.TestCase):
         self.assertEqual(media, [("image",)])
         self.assertEqual(atags, 1)
         self.assertTrue((self.temp_dir / "legacy.db.bak").exists())
+
+    def test_tweet_url_preview_and_parser_fallback(self):
+        import app.tweet_parser as parser_mod
+
+        # Invalid URLs rejected with 400
+        bad = self.client.post("/api/import/preview", json_body={"url": "https://example.com/post/123"})
+        self.assertEqual(bad.status_code, 400)
+
+        fx_payload = {
+            "code": 200,
+            "message": "OK",
+            "tweet": {
+                "id": "1900000000000000123",
+                "text": "Hello from FxTwitter!",
+                "created_timestamp": 1756000000,
+                "possibly_sensitive": True,
+                "author": {
+                    "id": "44196397",
+                    "name": "Demo Author",
+                    "screen_name": "demoauthor",
+                    "avatar_url": "https://pbs.twimg.com/profile_images/1/demo.jpg",
+                },
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/demo1.jpg",
+                            "width": 1200,
+                            "height": 800,
+                        },
+                        {
+                            "type": "video",
+                            "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/low.mp4",
+                            "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1/img/thumb.jpg",
+                            "width": 1280,
+                            "height": 720,
+                            "variants": [
+                                {"bitrate": 832000, "content_type": "video/mp4", "url": "https://video.twimg.com/low.mp4"},
+                                {"bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/high.mp4"},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+
+        with patch.object(parser_mod, "_fetch_json", return_value=fx_payload):
+            resp = self.client.post(
+                "/api/import/preview",
+                json_body={"url": "https://x.com/demoauthor/status/1900000000000000123?s=20"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertFalse(data["already_archived"])
+            self.assertEqual(data["parser_source"], "fxtwitter")
+            self.assertEqual(data["tweet_id"], "1900000000000000123")
+            self.assertEqual(data["twitter_id"], "44196397")
+            self.assertEqual(data["username"], "demoauthor")
+            self.assertTrue(data["possibly_sensitive"])
+            self.assertEqual(len(data["media"]), 2)
+            self.assertEqual(data["media"][0]["media_type"], "image")
+            self.assertEqual(data["media"][1]["media_type"], "video")
+            self.assertEqual(data["media"][1]["url"], "https://video.twimg.com/high.mp4")
+
+        # Fallback to X Syndication when FxTwitter fails
+        synd_payload = {
+            "id_str": "1900000000000000456",
+            "text": "Fallback from syndication",
+            "created_at": "2026-08-25T08:00:00.000Z",
+            "user": {
+                "id_str": "55555",
+                "screen_name": "fallback_user",
+                "name": "Fallback User",
+                "profile_image_url_https": "https://pbs.twimg.com/profile_images/2/fb_normal.jpg",
+            },
+            "mediaDetails": [
+                {
+                    "type": "photo",
+                    "media_url_https": "https://pbs.twimg.com/media/fb.jpg",
+                    "original_info": {"width": 640, "height": 480},
+                }
+            ],
+        }
+
+        def fake_fetch(url: str):
+            if "fxtwitter.com" in url:
+                raise parser_mod.TweetParserError("FxTwitter temporarily down")
+            return synd_payload
+
+        with patch.object(parser_mod, "_fetch_json", side_effect=fake_fetch):
+            resp2 = self.client.post(
+                "/api/import/preview",
+                json_body={"url": "https://twitter.com/fallback_user/status/1900000000000000456"},
+            )
+            self.assertEqual(resp2.status_code, 200)
+            d2 = resp2.json()
+            self.assertEqual(d2["parser_source"], "syndication")
+            self.assertEqual(d2["avatar_url"], "https://pbs.twimg.com/profile_images/2/fb_400x400.jpg")
+            self.assertEqual(len(d2["media"]), 1)
+
+        # Save the archive, then verify preview hits local duplicate cache immediately
+        saved = self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/fallback_user/status/1900000000000000456",
+                "twitter_id": "55555",
+                "username": "fallback_user",
+                "content": "Fallback from syndication",
+            },
+        ).json()
+        with patch.object(parser_mod, "_fetch_json", side_effect=AssertionError("Should not call upstream")):
+            dup_preview = self.client.post(
+                "/api/import/preview",
+                json_body={"url": "https://x.com/i/status/1900000000000000456"},
+            )
+            self.assertEqual(dup_preview.status_code, 200)
+            dp = dup_preview.json()
+            self.assertTrue(dp["already_archived"])
+            self.assertEqual(dp["existing_archive_id"], saved["id"])
+            self.assertEqual(dp["parser_source"], "local_archive")
+
+    def test_atomic_import_rollback_and_media_proxy_security(self):
+        # SSRF protection on preview media proxy
+        for blocked_url in (
+            "http://127.0.0.1:8000/api/health",
+            "https://example.com/photo.png",
+            "http://pbs.twimg.com/media/insecure.jpg",
+            "file:///etc/passwd",
+        ):
+            r = self.client.get("/api/import/media-proxy", params={"url": blocked_url})
+            self.assertEqual(r.status_code, 400, f"Expected 400 for {blocked_url}")
+
+        # Atomic rollback: 1st media downloads, 2nd fails -> zero DB rows and temp file cleaned
+        png_bytes = make_png_bytes(80, 60)
+        first_saved_path = self.test_storage / "media" / "tmp_atomic_1.png"
+        first_saved_path.write_bytes(png_bytes)
+
+        call_count = {"n": 0}
+
+        def fake_download(url: str, *, is_avatar: bool = False, user_id=None, fallback_thumbnail_url=None):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return self.storage_mod.SavedMediaInfo(
+                    filename="tmp_atomic_1.png",
+                    file_path="storage/media/tmp_atomic_1.png",
+                    thumbnail_path=None,
+                    media_type="image",
+                    size=len(png_bytes),
+                    width=80,
+                    height=60,
+                )
+            raise self.storage_mod.StorageValidationError("Simulated second media failure")
+
+        with patch.object(self.main_mod, "download_remote_file", side_effect=fake_download):
+            fail_resp = self.client.post(
+                "/api/archives/import",
+                json_body={
+                    "url": "https://x.com/atomic/status/99112233",
+                    "twitter_id": "atomic_user_1",
+                    "username": "atomic",
+                    "content": "Should roll back",
+                    "media": [
+                        {"url": "https://pbs.twimg.com/media/1.png", "spoiler": True},
+                        {"url": "https://pbs.twimg.com/media/2.png", "spoiler": True},
+                    ],
+                },
+            )
+            self.assertEqual(fail_resp.status_code, 400)
+
+        self.assertFalse(first_saved_path.exists())
+        self.assertEqual(len(self.client.get("/api/archives").json()), 0)
+        self.assertEqual(len(self.client.get("/api/users").json()), 0)
 
 
 if __name__ == "__main__":

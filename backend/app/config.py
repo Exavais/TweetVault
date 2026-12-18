@@ -10,13 +10,30 @@ THUMBNAIL_DIR = STORAGE_DIR / "thumbnails"
 DEFAULT_DB_PATH = BACKEND_DIR / "tweetvault.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH.as_posix()}")
 
-MAX_MEDIA_PER_ARCHIVE = int(os.getenv("MAX_MEDIA_PER_ARCHIVE", "4"))
+MAX_MEDIA_PER_ARCHIVE = int(os.getenv("MAX_MEDIA_PER_ARCHIVE", "20"))
 MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", str(20 * 1024 * 1024)))   # 20 MB
 MAX_VIDEO_SIZE = int(os.getenv("MAX_VIDEO_SIZE", str(200 * 1024 * 1024)))  # 200 MB
 MAX_AVATAR_SIZE = int(os.getenv("MAX_AVATAR_SIZE", str(10 * 1024 * 1024))) # 10 MB
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
+
+REMOTE_FETCH_TIMEOUT = int(os.getenv("REMOTE_FETCH_TIMEOUT", "20"))
+TWEETVAULT_PROXY = (
+    os.getenv("TWEETVAULT_PROXY")
+    or os.getenv("HTTPS_PROXY")
+    or os.getenv("https_proxy")
+    or os.getenv("HTTP_PROXY")
+    or os.getenv("http_proxy")
+    or None
+)
+ALLOWED_PREVIEW_PROXY_HOSTS = frozenset(
+    {
+        "pbs.twimg.com",
+        "abs.twimg.com",
+        "video.twimg.com",
+    }
+)
 
 _raw_origins = os.getenv(
     "CORS_ORIGINS",

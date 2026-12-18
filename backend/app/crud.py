@@ -155,6 +155,7 @@ def create_archive_with_user(
     avatar_path: str | None = None,
     tag_names: list[str] | None = None,
     comment_texts: list[str] | None = None,
+    media_records: list[dict] | None = None,
 ) -> Archive:
     resolved_tweet_id = tweet_id or extract_tweet_id(url)
     existing = find_existing_archive(db, url=url, tweet_id=resolved_tweet_id)
@@ -179,6 +180,21 @@ def create_archive_with_user(
         )
         db.add(db_archive)
         db.flush()
+
+        for rec in media_records or []:
+            db.add(
+                Media(
+                    archive_id=db_archive.id,
+                    filename=rec["filename"],
+                    file_path=rec["file_path"],
+                    thumbnail_path=rec.get("thumbnail_path"),
+                    media_type=rec["media_type"],
+                    width=rec.get("width"),
+                    height=rec.get("height"),
+                    size=rec.get("size"),
+                    spoiler=rec.get("spoiler", True),
+                )
+            )
 
         for raw_tag in tag_names or []:
             cleaned = raw_tag.strip().lstrip("#")

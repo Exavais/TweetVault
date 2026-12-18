@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from . import crud
 from .config import CORS_ORIGINS, MAX_MEDIA_PER_ARCHIVE, STORAGE_DIR, ensure_storage_dirs
 from .database import Base, engine, get_db
-from .migrations import run_startup_migrations
+from .migrations import extract_tweet_id, run_startup_migrations
 from .models import Media
 from .schemas import (
     ArchiveCreate,
@@ -21,8 +21,11 @@ from .schemas import (
     CommentUpdate,
     MediaResponse,
     MediaSpoilerUpdate,
+    PreviewMediaItem,
     TagCreate,
     TagResponse,
+    TweetPreviewRequest,
+    TweetPreviewResponse,
     UserCreate,
     UserResponse,
     UserUpdate,
@@ -31,8 +34,16 @@ from .storage import (
     StorageValidationError,
     delete_storage_file,
     download_remote_file,
+    fetch_preview_image,
     save_avatar_upload,
     save_media_upload,
+)
+from .tweet_parser import (
+    TweetNotFoundError,
+    TweetParserError,
+    TweetURLValidationError,
+    fetch_tweet_metadata,
+    parse_tweet_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -197,6 +208,93 @@ def create_archive(payload: ArchiveCreate, db: Session = Depends(get_db)):
         raise
 
 
+@app.post("/api/import/preview", response_model=TweetPreviewResponse)
+def preview_tweet_import(payload: TweetPreviewRequest, db: Session = Depends(get_db)):
+    try:
+        canonical_url, _username_hint, tweet_id = parse_tweet_url(payload.url)
+    except TweetURLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    existing = crud.find_existing_archive(db, url=canonical_url, tweet_id=tweet_id)
+    if existing is not None:
+        return TweetPreviewResponse(
+            url=existing.url,
+            tweet_id=existing.tweet_id or tweet_id,
+            already_archived=True,
+            existing_archive_id=existing.id,
+            twitter_id=existing.user.twitter_id,
+            username=existing.user.username,
+            display_name=existing.user.display_name,
+            avatar_url=existing.user.avatar_path,
+            content=existing.content,
+            tweet_created_at=existing.tweet_created_at,
+            possibly_sensitive=any(m.spoiler for m in existing.media),
+            media=[
+                PreviewMediaItem(
+                    url=m.file_path,
+                    thumbnail_url=m.thumbnail_path or m.file_path,
+                    media_type=m.media_type,
+                    width=m.width,
+                    height=m.height,
+                    spoiler=m.spoiler,
+                )
+                for m in existing.media
+            ],
+            parser_source="local_archive",
+        )
+
+    try:
+        parsed = fetch_tweet_metadata(payload.url)
+    except TweetURLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TweetNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TweetParserError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return TweetPreviewResponse(
+        url=parsed.url,
+        tweet_id=parsed.tweet_id,
+        already_archived=False,
+        existing_archive_id=None,
+        twitter_id=parsed.twitter_id,
+        username=parsed.username,
+        display_name=parsed.display_name,
+        avatar_url=parsed.avatar_url,
+        content=parsed.content,
+        tweet_created_at=parsed.tweet_created_at,
+        possibly_sensitive=parsed.possibly_sensitive,
+        media=[
+            PreviewMediaItem(
+                url=m.url,
+                thumbnail_url=m.thumbnail_url,
+                media_type=m.media_type,
+                width=m.width,
+                height=m.height,
+                spoiler=m.spoiler,
+            )
+            for m in parsed.media
+        ],
+        parser_source=parsed.parser_source,
+    )
+
+
+@app.get("/api/import/media-proxy")
+def proxy_import_preview_media(url: str = Query(..., min_length=1)):
+    try:
+        data, content_type = fetch_preview_image(url)
+    except StorageValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch preview image: {exc}") from exc
+
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=600"},
+    )
+
+
 @app.post("/api/archives/import", response_model=ArchiveResponse)
 def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
     if len(payload.media) > MAX_MEDIA_PER_ARCHIVE:
@@ -205,23 +303,63 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             detail=f"An archive can contain at most {MAX_MEDIA_PER_ARCHIVE} media items",
         )
 
+    resolved_tweet_id = payload.tweet_id or extract_tweet_id(payload.url)
+    existing = crud.find_existing_archive(db, url=payload.url, tweet_id=resolved_tweet_id)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Tweet is already archived",
+                "existing_archive_id": existing.id,
+            },
+        )
+
+    saved_files: list[str] = []
     downloaded_avatar: str | None = None
     if payload.avatar_url:
         try:
             info = download_remote_file(payload.avatar_url, is_avatar=True)
             downloaded_avatar = info.file_path
+            saved_files.append(downloaded_avatar)
         except Exception as exc:
             logger.warning("Import avatar download failed (%s): %s", payload.avatar_url, exc)
 
-    saved_files: list[str] = []
-    if downloaded_avatar:
-        saved_files.append(downloaded_avatar)
+    media_records: list[dict] = []
+    try:
+        for item in payload.media:
+            info = download_remote_file(
+                item.url,
+                is_avatar=False,
+                fallback_thumbnail_url=item.thumbnail_url,
+            )
+            saved_files.append(info.file_path)
+            if info.thumbnail_path:
+                saved_files.append(info.thumbnail_path)
+            media_records.append(
+                {
+                    "filename": info.filename,
+                    "file_path": info.file_path,
+                    "thumbnail_path": info.thumbnail_path,
+                    "media_type": info.media_type,
+                    "width": info.width,
+                    "height": info.height,
+                    "size": info.size,
+                    "spoiler": item.spoiler,
+                }
+            )
+    except Exception as exc:
+        for path in saved_files:
+            delete_storage_file(path)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Media download failed: {exc}",
+        ) from exc
 
     try:
         archive = crud.create_archive_with_user(
             db,
             url=payload.url,
-            tweet_id=payload.tweet_id,
+            tweet_id=resolved_tweet_id,
             twitter_id=payload.twitter_id,
             username=payload.username,
             display_name=payload.display_name,
@@ -230,6 +368,7 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             avatar_path=downloaded_avatar,
             tag_names=payload.tags,
             comment_texts=payload.comments,
+            media_records=media_records,
         )
     except crud.DuplicateArchiveError as exc:
         for path in saved_files:
@@ -246,39 +385,7 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             delete_storage_file(path)
         raise
 
-    # Download remote media items if provided
-    media_files_created: list[str] = []
-    try:
-        for item in payload.media:
-            info = download_remote_file(item.url, is_avatar=False)
-            media_files_created.append(info.file_path)
-            if info.thumbnail_path:
-                media_files_created.append(info.thumbnail_path)
-            db.add(
-                Media(
-                    archive_id=archive.id,
-                    filename=info.filename,
-                    file_path=info.file_path,
-                    thumbnail_path=info.thumbnail_path,
-                    media_type=info.media_type,
-                    width=info.width,
-                    height=info.height,
-                    size=info.size,
-                    spoiler=item.spoiler,
-                )
-            )
-        if payload.media:
-            db.commit()
-    except Exception as exc:
-        db.rollback()
-        for path in media_files_created:
-            delete_storage_file(path)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Archive created (id={archive.id}), but media download failed: {exc}",
-        ) from exc
-
-    return crud.get_archive(db, archive.id)
+    return archive
 
 
 @app.get("/api/archives", response_model=list[ArchiveResponse])

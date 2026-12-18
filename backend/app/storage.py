@@ -14,6 +14,7 @@ from fastapi import UploadFile
 
 from .config import (
     ALLOWED_IMAGE_EXTENSIONS,
+    ALLOWED_PREVIEW_PROXY_HOSTS,
     ALLOWED_VIDEO_EXTENSIONS,
     AVATAR_DIR,
     BACKEND_DIR,
@@ -21,8 +22,10 @@ from .config import (
     MAX_IMAGE_SIZE,
     MAX_VIDEO_SIZE,
     MEDIA_DIR,
+    REMOTE_FETCH_TIMEOUT,
     STORAGE_DIR,
     THUMBNAIL_DIR,
+    TWEETVAULT_PROXY,
     ensure_storage_dirs,
 )
 
@@ -341,11 +344,98 @@ def save_avatar_upload(file: UploadFile, user_id: int) -> str:
     return dest_path.relative_to(BACKEND_DIR).as_posix()
 
 
+def _build_remote_opener() -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = []
+    if TWEETVAULT_PROXY:
+        handlers.append(
+            urllib.request.ProxyHandler(
+                {
+                    "http": TWEETVAULT_PROXY,
+                    "https": TWEETVAULT_PROXY,
+                }
+            )
+        )
+    return urllib.request.build_opener(*handlers)
+
+
+def _download_thumbnail_fallback(url: str, video_stem: str) -> tuple[str | None, int | None, int | None]:
+    """Download a remote thumbnail image when FFmpeg frame extraction fails."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return None, None, None
+        opener = _build_remote_opener()
+        req = urllib.request.Request(url, headers={"User-Agent": "TweetVault/0.2"})
+        with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
+            content_type = resp.headers.get("Content-Type")
+            raw_name = Path(urllib.parse.unquote(parsed.path)).name or "thumb.jpg"
+            header = resp.read(65536)
+            if not header:
+                return None, None, None
+            media_type, ext = detect_media_type(raw_name, content_type, header)
+            if media_type != "image":
+                return None, None, None
+            dest_path = THUMBNAIL_DIR / f"{video_stem}{ext}"
+            _write_stream_checked(resp.read, dest_path, MAX_IMAGE_SIZE, initial_chunk=header)
+        w, h = get_image_dimensions(dest_path)
+        return dest_path.relative_to(BACKEND_DIR).as_posix(), w, h
+    except Exception:
+        logger.warning("Fallback thumbnail download failed for %s", url, exc_info=True)
+        return None, None, None
+
+
+def fetch_preview_image(url: str) -> tuple[bytes, str]:
+    """SSRF-safe image fetcher strictly limited to X/Twitter CDN hosts for import preview."""
+    parsed = urllib.parse.urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in ALLOWED_PREVIEW_PROXY_HOSTS:
+        raise StorageValidationError("Preview proxy only allows HTTPS images from X CDN hosts")
+
+    opener = _build_remote_opener()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "TweetVault/0.2",
+            "Accept": "image/*",
+        },
+    )
+    with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
+        content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_AVATAR_SIZE:
+                raise StorageValidationError("Preview image exceeds maximum allowed size")
+            chunks.append(chunk)
+
+    data = b"".join(chunks)
+    if not data:
+        raise StorageValidationError("Preview image is empty")
+
+    media_type, ext = detect_media_type(Path(parsed.path).name, content_type, data[:65536])
+    if media_type != "image":
+        raise StorageValidationError("Preview proxy only serves image files")
+
+    ext_to_mime = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+    }
+    return data, ext_to_mime.get(ext, content_type or "image/jpeg")
+
+
 def download_remote_file(
     url: str,
     *,
     is_avatar: bool = False,
     user_id: int | None = None,
+    fallback_thumbnail_url: str | None = None,
 ) -> SavedMediaInfo:
     """Download a remote image/video or avatar locally with validation."""
     ensure_storage_dirs()
@@ -353,11 +443,12 @@ def download_remote_file(
     if parsed.scheme not in ("http", "https"):
         raise StorageValidationError("Only http and https URLs are supported")
 
+    opener = _build_remote_opener()
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "TweetVault/1.0"},
+        headers={"User-Agent": "TweetVault/0.2"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
         content_type = resp.headers.get("Content-Type")
         raw_name = Path(urllib.parse.unquote(parsed.path)).name or "remote_file"
         header = resp.read(65536)
@@ -393,6 +484,12 @@ def download_remote_file(
         width, height = get_image_dimensions(dest_path)
     elif media_type == "video":
         thumbnail_path, width, height = generate_video_thumbnail(dest_path)
+        if thumbnail_path is None and fallback_thumbnail_url:
+            thumbnail_path, fb_w, fb_h = _download_thumbnail_fallback(
+                fallback_thumbnail_url, dest_path.stem
+            )
+            width = width or fb_w
+            height = height or fb_h
 
     return SavedMediaInfo(
         filename=clean_name,

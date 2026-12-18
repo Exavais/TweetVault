@@ -175,12 +175,66 @@ class ArchiveCreate(BaseModel):
 class ImportMediaItem(BaseModel):
     url: str = Field(..., min_length=1)
     spoiler: bool = True
+    thumbnail_url: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def clean_url(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("media url must not be empty")
+        return cleaned
+
+    @field_validator("thumbnail_url")
+    @classmethod
+    def clean_thumbnail_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
 
 
 class ArchiveImport(ArchiveCreate):
     tags: list[str] = Field(default_factory=list)
     comments: list[str] = Field(default_factory=list)
     media: list[ImportMediaItem] = Field(default_factory=list)
+
+
+class TweetPreviewRequest(BaseModel):
+    url: str = Field(..., min_length=1)
+
+    @field_validator("url")
+    @classmethod
+    def clean_url(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("url must not be empty")
+        return cleaned
+
+
+class PreviewMediaItem(BaseModel):
+    url: str
+    thumbnail_url: str | None = None
+    media_type: str
+    width: int | None = None
+    height: int | None = None
+    spoiler: bool = True
+
+
+class TweetPreviewResponse(BaseModel):
+    url: str
+    tweet_id: str
+    already_archived: bool = False
+    existing_archive_id: int | None = None
+    twitter_id: str
+    username: str
+    display_name: str | None = None
+    avatar_url: str | None = None
+    content: str = ""
+    tweet_created_at: datetime | None = None
+    possibly_sensitive: bool = False
+    media: list[PreviewMediaItem] = Field(default_factory=list)
+    parser_source: str
 
 
 class ArchiveResponse(BaseModel):
