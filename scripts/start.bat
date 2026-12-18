@@ -35,7 +35,7 @@ if "%SYS_PYTHON%"=="" (
 )
 if "%SYS_PYTHON%"=="" (
   echo [ERROR] Python 3.10+ was not found in PATH. Please install Python for Windows first.
-  pause
+  if "%NO_BROWSER%"=="0" pause
   exit /b 1
 )
 
@@ -45,7 +45,7 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
   %SYS_PYTHON% -m venv "%VENV_DIR%"
   if errorlevel 1 (
     echo [ERROR] Failed to create virtual environment.
-    pause
+    if "%NO_BROWSER%"=="0" pause
     exit /b 1
   )
   echo Installing backend dependencies...
@@ -53,7 +53,7 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
   "%VENV_DIR%\Scripts\python.exe" -m pip install -r "%BACKEND_DIR%\requirements.txt"
   if errorlevel 1 (
     echo [ERROR] Failed to install backend dependencies.
-    pause
+    if "%NO_BROWSER%"=="0" pause
     exit /b 1
   )
 )
@@ -71,7 +71,7 @@ if not exist "%FRONTEND_DIR%\node_modules" (
   if errorlevel 1 (
     popd
     echo [ERROR] npm install failed. Ensure Node.js is installed or copy frontend\dist from WSL.
-    pause
+    if "%NO_BROWSER%"=="0" pause
     exit /b 1
   )
 )
@@ -80,7 +80,7 @@ set "BUILD_ERR=%errorlevel%"
 popd
 if not "%BUILD_ERR%"=="0" (
   echo [ERROR] Frontend build failed. Ensure Node.js is installed or pre-build frontend\dist in WSL.
-  pause
+  if "%NO_BROWSER%"=="0" pause
   exit /b 1
 )
 
@@ -94,7 +94,7 @@ if not "%TWEETVAULT_DATA_DIR%"=="" (
 echo Starting TweetVault at http://%HOST%:%PORT% ...
 
 if "%NO_BROWSER%"=="0" (
-  start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%HOST%:%PORT%"
+  start /B powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 2; Start-Process 'http://%HOST%:%PORT%'"
 )
 
 pushd "%BACKEND_DIR%"

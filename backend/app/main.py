@@ -123,7 +123,13 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "data_dir": str(DATA_DIR)}
+    return {
+        "status": "ok",
+        "data_dir": str(DATA_DIR),
+        "serving_frontend": bool(
+            SERVE_FRONTEND and (FRONTEND_DIST_DIR / "index.html").is_file()
+        ),
+    }
 
 
 # ---- Users ----

@@ -4,7 +4,7 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
-SERVE_FRONTEND = os.getenv("SERVE_FRONTEND", "0").strip().lower() in ("1", "true", "yes")
+SERVE_FRONTEND = os.getenv("SERVE_FRONTEND", "1").strip().lower() not in ("0", "false", "no")
 
 _raw_data_dir = os.getenv("TWEETVAULT_DATA_DIR", "").strip()
 DATA_DIR = Path(_raw_data_dir).expanduser().resolve() if _raw_data_dir else BACKEND_DIR
