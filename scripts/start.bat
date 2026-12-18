@@ -15,9 +15,15 @@ if "%HOST%"=="" set "HOST=127.0.0.1"
 if "%PORT%"=="" set "PORT=8000"
 set "SERVE_FRONTEND=1"
 
-if not "%~1"=="" (
-  if /I not "%~1"=="--no-browser" (
-    set "TWEETVAULT_DATA_DIR=%~1"
+set "REBUILD=0"
+set "NO_BROWSER=0"
+for %%A in (%*) do (
+  if /I "%%~A"=="--build" (
+    set "REBUILD=1"
+  ) else if /I "%%~A"=="--no-browser" (
+    set "NO_BROWSER=1"
+  ) else (
+    set "TWEETVAULT_DATA_DIR=%%~A"
   )
 )
 
@@ -52,19 +58,33 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
   )
 )
 
-if not exist "%FRONTEND_DIR%\dist\index.html" (
-  echo Frontend build not found. Running npm run build...
-  pushd "%FRONTEND_DIR%"
-  call npm run build
-  set "BUILD_ERR=!errorlevel!"
-  popd
-  if not "!BUILD_ERR!"=="0" (
-    echo [ERROR] Frontend build failed. Ensure Node.js is installed or pre-build frontend\dist in WSL.
+if "%REBUILD%"=="1" goto :build_frontend
+if not exist "%FRONTEND_DIR%\dist\index.html" goto :build_frontend
+goto :start_server
+
+:build_frontend
+echo Building frontend bundle...
+pushd "%FRONTEND_DIR%"
+if not exist "%FRONTEND_DIR%\node_modules" (
+  echo Installing frontend dependencies...
+  call npm install
+  if errorlevel 1 (
+    popd
+    echo [ERROR] npm install failed. Ensure Node.js is installed or copy frontend\dist from WSL.
     pause
     exit /b 1
   )
 )
+call npm run build
+set "BUILD_ERR=%errorlevel%"
+popd
+if not "%BUILD_ERR%"=="0" (
+  echo [ERROR] Frontend build failed. Ensure Node.js is installed or pre-build frontend\dist in WSL.
+  pause
+  exit /b 1
+)
 
+:start_server
 if not "%TWEETVAULT_DATA_DIR%"=="" (
   echo Data directory: %TWEETVAULT_DATA_DIR%
 ) else (
@@ -73,7 +93,7 @@ if not "%TWEETVAULT_DATA_DIR%"=="" (
 
 echo Starting TweetVault at http://%HOST%:%PORT% ...
 
-if /I not "%~1"=="--no-browser" if /I not "%~2"=="--no-browser" (
+if "%NO_BROWSER%"=="0" (
   start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%HOST%:%PORT%"
 )
 
