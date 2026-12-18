@@ -162,7 +162,7 @@ Node/npm 依赖与 Python venv 是两套独立环境。
 | `size` | 整数 | 文件大小（字节） |
 | `spoiler` | 布尔值 | 默认是否需要模糊遮罩 |
 
-关系：`Archive 1 : N Media`。一条推文最多支持 4 个媒体附件（前端布局按 1–4 个设计）；后端也应校验数量，避免只靠前端限制。
+关系：`Archive 1 : N Media`。一条推文最多支持 20 个媒体附件（单图原比例 + 多图横向 Carousel）；后端也应校验数量，避免只靠前端限制。
 
 媒体文件本地保存。推荐目录结构：
 
@@ -322,7 +322,7 @@ Timeline / Detail 可以展示
 3. `@username`
 4. Post time（原始推文发布时间）
 5. Tweet 正文
-6. 1–4 个图片/视频附件
+6. 1–20 个图片/视频附件
 
 Timeline 不必把 Saved time 作为主要信息展示；Saved time 放到 Detail。
 
@@ -494,14 +494,14 @@ Media 是目前最需要优先稳定的模块。近期多轮修改导致 MediaGr
 
 ### 8.5 媒体数量与布局
 
-每条 Archive 最多 4 个媒体。**已确认采用新规范（对齐 X 官方最新 Carousel 形式）**：
+每条 Archive 最多 20 个媒体。**已确认采用新规范（对齐 X 官方最新 Carousel 形式）**：
 
 #### 1 个媒体
 
 - 单张图片按原始宽高比例展示，宽度填充内容区，设置合理 `max-height`（不裁剪、不塌陷）。
 - 单视频在存在缩略图时按自然比例展示封面；无缩略图时展示带最小高度的视频占位卡片，不塌陷。
 
-#### 2–4 个媒体（横向 Carousel）
+#### 2–20 个媒体（横向 Carousel）
 
 - 采用 X 官方最新的**横向可滑动轮播条（Horizontal Carousel）**，而非早期固定 2/3/4 格拼图。
 - 每张幻灯片统一高度，宽度按媒体原始宽高比自适应（并做合理比例钳制，兼顾竖图与宽图），支持水平滚动与 `scroll-snap` 吸附。
@@ -587,7 +587,7 @@ FFmpeg 的安装、调用、失败处理和缩略图路径都需要实现并测�
 ### `MediaGrid`
 
 - 接收 `media: Media[]`。
-- 按 1–4 个数量布局。
+- 按 1–20 个数量布局（单图自然比例 / 多图横向 Carousel）。
 - 管理当前被查看的媒体 index。
 - 打开 ImageViewer / VideoViewer 或一个统一 MediaViewer。
 - 负责切换媒体类型时仍保持正确 index。
@@ -736,8 +736,8 @@ Timeline / Detail 的 Archive 响应应包含嵌套 User 和 Media：
 | 统一 MediaViewer | Portal 全屏查看器、ImageViewer 滚轮/按钮缩放与 Pointer Capture 拖动、VideoViewer 原生控件 | 已完成并测试通过 |
 | 视频上传与缩略图 | 魔数 + MIME 校验、本地保存、FFmpeg 自动抽帧落盘与无封面 fallback | 已完成并测试通过 |
 | Search | 多条件检索（关键词、作者、标签、备注、媒体类型、有无媒体、发布/归档时间范围） | 已完成并测试通过 |
-| Import | 手动归档表单 + 结构化 JSON 批量导入（含远程头像/媒体下载） | 已完成（待后续接入真实 X 数据源） |
-| 真实 X 链接自动抓取 | 输入 X URL 自动解析正文/作者/媒体 | 待后续确定数据源后实现 |
+| Import | URL 一键解析预览（FxTwitter + Syndication 降级、选择性保存媒体与 Spoiler、预览代理）+ 手动表单 + 结构化 JSON 批量导入 | 已完成并测试通过 |
+| 浏览器扩展一键收藏 | Chrome/Edge 扩展直接抓取登录态/敏感推文 | Phase 2B 待开发 |
 
 ---
 
@@ -762,7 +762,7 @@ Timeline / Detail 的 Archive 响应应包含嵌套 User 和 Media：
 4. ImageViewer 的关闭、切换、计数。
 5. 鼠标滚轮缩放。
 6. Pointer Events 拖动；确保按住时实时跟随、松开立即停止。
-7. 回归测试 1–4 张图以及 Timeline/Detail 两处入口。
+7. 回归测试单图与多图（最多 20 张）以及 Timeline/Detail 两处入口。
 
 ### P2：完成视频支持
 
@@ -821,7 +821,7 @@ Timeline / Detail 的 Archive 响应应包含嵌套 User 和 Media：
 ### 图片验收
 
 - 单张图显示完整且不塌陷，保持原比例。
-- 多图（2–4 张）采用横向 Carousel 展示，支持水平滑动、左右箭头、圆点指示器与计数，高度协调不抖动。
+- 多图（2–20 张）采用横向 Carousel 展示，支持水平滑动、左右箭头、圆点指示器与计数，高度协调不抖动。
 - spoiler 首次点击揭示，第二次打开 Viewer。
 - Hide 按钮恢复遮罩且不冒泡。
 - Viewer 的 X、ESC、箭头、左右键、计数、滚轮缩放、按住拖动均正常。
