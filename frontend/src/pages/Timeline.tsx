@@ -1,62 +1,143 @@
 import { useEffect, useState } from "react";
-import client from "../api/client";
-import type { Tweet } from "../types/tweet";
+import { Link, useSearchParams } from "react-router-dom";
+import { getTimeline } from "../api/archives";
+import { extractErrorMessage } from "../api/client";
 import TweetCard from "../components/TweetCard";
+import type { Archive } from "../types/tweet";
 
+export default function Timeline() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const authorFilter = searchParams.get("author") || "";
+  const tagFilter = searchParams.get("tag") || "";
 
-export default function Timeline(){
+  const [reloadTick, setReloadTick] = useState(0);
+  const requestKey = `${authorFilter}|${tagFilter}|${reloadTick}`;
 
-    const [tweets,setTweets] = useState<Tweet[]>([]);
+  const [state, setState] = useState<{
+    key: string;
+    tweets: Archive[];
+    error: string | null;
+  }>({
+    key: "",
+    tweets: [],
+    error: null,
+  });
 
+  useEffect(() => {
+    let active = true;
+    getTimeline({
+      author: authorFilter || undefined,
+      tag: tagFilter || undefined,
+    })
+      .then((data) => {
+        if (!active) return;
+        setState({ key: requestKey, tweets: data, error: null });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setState({
+          key: requestKey,
+          tweets: [],
+          error: extractErrorMessage(err, "Failed to load timeline"),
+        });
+      });
 
-    useEffect(()=>{
+    return () => {
+      active = false;
+    };
+  }, [authorFilter, tagFilter, requestKey]);
 
-        client
-            .get("/timeline")
-            .then(res=>{
-                setTweets(res.data);
-            });
+  const loading = state.key !== requestKey;
+  const { tweets, error } = state;
 
-    },[]);
+  return (
+    <div>
+      {(authorFilter || tagFilter) && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 14,
+            padding: "12px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              Filtered by:
+            </span>
+            {authorFilter && (
+              <span className="tag-chip">@{authorFilter}</span>
+            )}
+            {tagFilter && <span className="tag-chip">#{tagFilter}</span>}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setSearchParams({})}
+          >
+            Clear filter
+          </button>
+        </div>
+      )}
 
+      {!loading && error && (
+        <div
+          className="error-banner"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+          }}
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setReloadTick((t) => t + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
-    return (
-
-    <div
-
-        style={{
-
-            maxWidth:"800px",
-
-            margin:"auto",
-
-            padding:"20px"
-
-        }}
-
-    >
-
-        {
-
-            tweets.map(
-
-                tweet=>(
-
-                    <TweetCard
-
-                        key={tweet.id}
-
-                        tweet={tweet}
-
-                    />
-
-                )
-
-            )
-
-        }
-
+      {loading ? (
+        <div className="status-box">Loading timeline...</div>
+      ) : tweets.length === 0 ? (
+        <div className="status-box">
+          <div style={{ fontWeight: 600, marginBottom: 8, color: "var(--text)" }}>
+            No archived tweets found
+          </div>
+          <div style={{ marginBottom: 16, fontSize: 14 }}>
+            {authorFilter || tagFilter
+              ? "Try clearing your active filter."
+              : "Start archiving tweets to browse them here."}
+          </div>
+          {authorFilter || tagFilter ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setSearchParams({})}
+            >
+              Show all archives
+            </button>
+          ) : (
+            <Link
+              to="/import"
+              className="btn btn-primary"
+              style={{ textDecoration: "none" }}
+            >
+              Import first tweet
+            </Link>
+          )}
+        </div>
+      ) : (
+        tweets.map((tweet) => <TweetCard key={tweet.id} tweet={tweet} />)
+      )}
     </div>
-
-    )
+  );
 }

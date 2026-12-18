@@ -1,199 +1,148 @@
 import { useState } from "react";
-
 import type { Media } from "../types/tweet";
+import { getStorageUrl, isVideoMedia } from "../utils/media";
 
-
-interface Props {
-
-    media: Media;
-
-    onClick: () => void;
-
+interface MediaPreviewProps {
+  media: Media;
+  mode: "single" | "carousel";
+  onOpen: () => void;
+  onDimensionsKnown?: (width: number, height: number) => void;
 }
 
-
-
 export default function MediaPreview({
+  media,
+  mode,
+  onOpen,
+  onDimensionsKnown,
+}: MediaPreviewProps) {
+  const spoilerKey = `${media.id}:${media.spoiler}`;
+  const [hiddenOverride, setHiddenOverride] = useState<{
+    key: string;
+    value: boolean;
+  } | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-    media,
+  const hidden =
+    hiddenOverride && hiddenOverride.key === spoilerKey
+      ? hiddenOverride.value
+      : media.spoiler;
 
-    onClick
+  const isVideo = isVideoMedia(media);
+  const imageSrc = isVideo
+    ? getStorageUrl(media.thumbnail_path)
+    : getStorageUrl(media.file_path);
+  const imgError = Boolean(imageSrc && failedSrc === imageSrc);
 
-}: Props) {
+  function setHidden(next: boolean) {
+    setHiddenOverride({ key: spoilerKey, value: next });
+  }
 
-
-    const [hidden, setHidden] = useState(
-        media.spoiler
-    );
-
-
-    const imageUrl =
-        `http://127.0.0.1:8000/${media.file_path}`;
-
-
-
-    function handleClick(){
-
-        if(hidden){
-
-            // 第一次点击：取消 spoiler
-
-            setHidden(false);
-
-        }
-        else{
-
-            // 第二次点击：查看原图
-
-            onClick();
-
-        }
-
+  function handleActivate(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (hidden) {
+      setHidden(false);
+      return;
     }
+    onOpen();
+  }
 
+  function handleHide(e: React.MouseEvent) {
+    e.stopPropagation();
+    setHidden(true);
+  }
 
-
-    return (
-
-        <div
-
-            onClick={handleClick}
-
+  return (
+    <div
+      className={`media-preview ${mode}`}
+      onClick={handleActivate}
+      role="button"
+      tabIndex={0}
+      aria-label={
+        hidden
+          ? `Reveal spoiler for ${media.filename}`
+          : `Open ${isVideo ? "video" : "image"} ${media.filename}`
+      }
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (hidden) setHidden(false);
+          else onOpen();
+        }
+      }}
+    >
+      {imageSrc && !imgError ? (
+        <img
+          className={`media-preview-img${hidden ? " blurred" : ""}`}
+          src={imageSrc}
+          alt={media.filename}
+          loading="lazy"
+          draggable={false}
+          onLoad={(e) => {
+            if (
+              onDimensionsKnown &&
+              e.currentTarget.naturalWidth > 0 &&
+              e.currentTarget.naturalHeight > 0
+            ) {
+              onDimensionsKnown(
+                e.currentTarget.naturalWidth,
+                e.currentTarget.naturalHeight
+              );
+            }
+          }}
+          onError={() => setFailedSrc(imageSrc)}
+        />
+      ) : isVideo ? (
+        <div className={`media-video-fallback${hidden ? " blurred" : ""}`}>
+          <div className="media-video-play-icon" aria-hidden="true">
+            ▶
+          </div>
+          <div style={{ fontWeight: 600, fontSize: 14 }}>Video attachment</div>
+          <div
             style={{
-
-                width:"100%",
-
-                height:"100%",
-
-                overflow:"hidden",
-
-                borderRadius:"12px",
-
-                cursor:"pointer",
-
-                position:"relative"
-
+              fontSize: 12,
+              opacity: 0.72,
+              maxWidth: "90%",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
             }}
-
-        >
-
-            <img
-
-                src={imageUrl}
-
-                alt={media.filename}
-
-                style={{
-
-                    width:"100%",
-
-                    height:"100%",
-
-                    objectFit:"cover",
-
-                    filter: hidden
-                        ?
-                        "blur(18px)"
-                        :
-                        "none",
-
-                    transform: hidden
-                        ?
-                        "scale(1.08)"
-                        :
-                        "scale(1)"
-
-                }}
-
-            />
-
-
-
-            {
-                hidden &&
-
-                <div
-
-                    style={{
-
-                        position:"absolute",
-
-                        inset:0,
-
-                        display:"flex",
-
-                        alignItems:"center",
-
-                        justifyContent:"center",
-
-                        color:"white",
-
-                        background:
-                            "rgba(0,0,0,0.15)",
-
-                        fontSize:"14px"
-
-                    }}
-
-                >
-
-                    Click to reveal
-
-                </div>
-
-            }
-
-
-
-            {
-                !hidden &&
-
-                <button
-
-                    onClick={(e)=>{
-
-                        e.stopPropagation();
-
-                        setHidden(true);
-
-                    }}
-
-                    style={{
-
-                        position:"absolute",
-
-                        right:"8px",
-
-                        top:"8px",
-
-                        background:
-                            "rgba(0,0,0,0.5)",
-
-                        color:"white",
-
-                        border:"none",
-
-                        borderRadius:"8px",
-
-                        padding:"4px 8px",
-
-                        cursor:"pointer",
-
-                        zIndex:2
-
-                    }}
-
-                >
-
-                    Hide
-
-                </button>
-
-            }
-
-
+          >
+            {media.filename}
+          </div>
         </div>
+      ) : (
+        <div className="media-video-fallback">
+          <div style={{ fontWeight: 600, fontSize: 14 }}>
+            Unable to load image
+          </div>
+          <div style={{ fontSize: 12, opacity: 0.72 }}>{media.filename}</div>
+        </div>
+      )}
 
-    );
+      {isVideo && imageSrc && !imgError && !hidden && (
+        <div className="media-video-badge" aria-hidden="true">
+          <span>▶</span>
+          <span>Video</span>
+        </div>
+      )}
 
+      {hidden && (
+        <div className="media-spoiler-overlay">
+          <span className="media-spoiler-pill">Click to reveal</span>
+        </div>
+      )}
+
+      {!hidden && (
+        <button
+          type="button"
+          className="media-hide-btn"
+          onClick={handleHide}
+          aria-label="Hide media spoiler"
+        >
+          Hide
+        </button>
+      )}
+    </div>
+  );
 }

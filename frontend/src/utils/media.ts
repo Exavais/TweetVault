@@ -1,0 +1,26 @@
+import type { Media } from "../types/tweet";
+
+export const API_BASE_URL: string = (
+  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
+
+export function getStorageUrl(relPath: string | null | undefined): string | null {
+  if (!relPath) return null;
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const encoded = normalized
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${API_BASE_URL}/${encoded}`;
+}
+
+export function isVideoMedia(media: Pick<Media, "media_type">): boolean {
+  return media.media_type.toLowerCase().startsWith("video");
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
