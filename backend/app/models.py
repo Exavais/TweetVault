@@ -137,6 +137,7 @@ class Media(Base):
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
     size = Column(Integer, nullable=True)
+    sha256 = Column(String(64), nullable=True, index=True)
     spoiler = Column(Boolean, nullable=False, default=True)
 
     archive = relationship("Archive", back_populates="media")
@@ -190,3 +191,25 @@ class Comment(Base):
     updated_at = Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
     archive = relationship("Archive", back_populates="comments")
+    history = relationship(
+        "CommentHistory",
+        back_populates="comment",
+        order_by="desc(CommentHistory.created_at), desc(CommentHistory.id)",
+        cascade="all, delete-orphan",
+    )
+
+
+class CommentHistory(Base):
+    __tablename__ = "comment_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    comment_id = Column(
+        Integer,
+        ForeignKey("comments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    content = Column(Text, nullable=False)
+    created_at = Column(UTCDateTime, nullable=False, default=utcnow)
+
+    comment = relationship("Comment", back_populates="history")

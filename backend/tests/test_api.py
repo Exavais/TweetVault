@@ -200,6 +200,8 @@ class TweetVaultAPITestCase(unittest.TestCase):
     def setUp(self):
         self.db_mod.Base.metadata.drop_all(bind=self.engine)
         self.db_mod.Base.metadata.create_all(bind=self.engine)
+        shutil.rmtree(self.test_storage, ignore_errors=True)
+        self.config_mod.ensure_storage_dirs()
 
     def test_user_and_tweet_deduplication(self):
         payload1 = {
@@ -874,6 +876,153 @@ class TweetVaultAPITestCase(unittest.TestCase):
             _to_preview_thumbnail_url("https://pbs.twimg.com/profile_images/1/av.jpg"),
             "https://pbs.twimg.com/profile_images/1/av.jpg",
         )
+
+    def test_milestone_2c_library_edit_comment_history_export_and_audit(self):
+        # Create 3 archives by same author (with a username change) to test pagination & stats
+        a1 = self.client.post(
+            "/api/archives/import",
+            json_body={
+                "url": "https://x.com/alpha/status/81001",
+                "twitter_id": "u_2c_1",
+                "username": "alpha",
+                "display_name": "Alpha",
+                "content": "Post 1",
+                "tweet_created_at": "2026-08-01T10:00:00Z",
+                "tags": ["AI", "Design"],
+                "comments": ["First note v1"],
+            },
+        ).json()
+        a2 = self.client.post(
+            "/api/archives/import",
+            json_body={
+                "url": "https://x.com/alpha_v2/status/81002",
+                "twitter_id": "u_2c_1",
+                "username": "alpha_v2",
+                "display_name": "Alpha V2",
+                "content": "Post 2",
+                "tweet_created_at": "2026-08-02T10:00:00Z",
+                "tags": ["AI"],
+            },
+        ).json()
+        a3 = self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/beta/status/81003",
+                "twitter_id": "u_2c_2",
+                "username": "beta",
+                "content": "Post 3",
+                "tweet_created_at": "2026-08-03T10:00:00Z",
+            },
+        ).json()
+
+        # 1. Timeline pagination + X-Total-Count header
+        p1 = self.client.get("/api/timeline", params={"limit": 2, "offset": 0})
+        self.assertEqual(p1.status_code, 200)
+        self.assertEqual(p1.headers.get("x-total-count"), "3")
+        self.assertEqual(len(p1.json()), 2)
+        p2 = self.client.get("/api/timeline", params={"limit": 2, "offset": 2})
+        self.assertEqual(p2.headers.get("x-total-count"), "3")
+        self.assertEqual(len(p2.json()), 1)
+
+        # 2. Edit Archive content & tweet_created_at
+        edited = self.client.patch(
+            f"/api/archives/{a1['id']}",
+            json_body={
+                "content": "Post 1 (edited)",
+                "tweet_created_at": "2026-08-05T12:30:00Z",
+            },
+        )
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(edited.json()["content"], "Post 1 (edited)")
+        self.assertIn("2026-08-05", edited.json()["tweet_created_at"])
+
+        cleared = self.client.patch(
+            f"/api/archives/{a3['id']}",
+            json_body={"clear_tweet_created_at": True},
+        )
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(cleared.json()["tweet_created_at"])
+
+        # 3. Comment modification history
+        comments = self.client.get(f"/api/archives/{a1['id']}/comments").json()
+        cid = comments[0]["id"]
+        self.assertEqual(comments[0]["history"], [])
+
+        u1 = self.client.patch(f"/api/comments/{cid}", json_body={"content": "First note v2"}).json()
+        self.assertEqual(len(u1["history"]), 1)
+        self.assertEqual(u1["history"][0]["content"], "First note v1")
+
+        u2 = self.client.patch(f"/api/comments/{cid}", json_body={"content": "First note v3"}).json()
+        self.assertEqual(len(u2["history"]), 2)
+        self.assertEqual([h["content"] for h in u2["history"]], ["First note v2", "First note v1"])
+
+        hist_api = self.client.get(f"/api/comments/{cid}/history").json()
+        self.assertEqual([h["content"] for h in hist_api], ["First note v2", "First note v1"])
+
+        # 4. User & Tag Library stats, rename, conflict, delete
+        u_stats = self.client.get("/api/users/stats").json()
+        self.assertEqual(u_stats[0]["username"], "alpha_v2")
+        self.assertEqual(u_stats[0]["archive_count"], 2)
+        self.assertEqual(u_stats[0]["previous_usernames"], ["alpha"])
+
+        t_stats = self.client.get("/api/tags/stats").json()
+        self.assertEqual(t_stats[0]["name"], "AI")
+        self.assertEqual(t_stats[0]["archive_count"], 2)
+        ai_tag_id = t_stats[0]["id"]
+        design_tag_id = t_stats[1]["id"]
+
+        # Conflict on duplicate rename -> 409
+        self.assertEqual(
+            self.client.patch(f"/api/tags/{design_tag_id}", json_body={"name": "AI"}).status_code,
+            409,
+        )
+        # Valid rename -> 200
+        renamed = self.client.patch(f"/api/tags/{ai_tag_id}", json_body={"name": "LLM"})
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["name"], "LLM")
+
+        # Global tag delete
+        self.assertEqual(self.client.delete(f"/api/tags/{design_tag_id}").status_code, 200)
+        self.assertEqual(len(self.client.get("/api/tags/stats").json()), 1)
+
+        # 5. Media SHA-256 duplicate detection, storage audit, and orphan cleanup
+        same_png = make_png_bytes(40, 40)
+        m1 = self.client.post(
+            f"/api/archives/{a1['id']}/media/upload",
+            files={"file": ("dup1.png", same_png, "image/png")},
+        ).json()
+        m2 = self.client.post(
+            f"/api/archives/{a2['id']}/media/upload",
+            files={"file": ("dup2.png", same_png, "image/png")},
+        ).json()
+        self.assertIsNotNone(m1["sha256"])
+        self.assertEqual(m1["sha256"], m2["sha256"])
+
+        orphan_file = self.test_storage / "media" / "orphan_leftover.png"
+        orphan_file.write_bytes(b"orphan-bytes")
+
+        audit = self.client.get("/api/storage/audit").json()
+        self.assertEqual(len(audit["duplicate_media_groups"]), 1)
+        self.assertEqual(audit["duplicate_media_groups"][0]["count"], 2)
+        self.assertEqual([o["path"] for o in audit["orphan_files"]], ["storage/media/orphan_leftover.png"])
+        self.assertEqual(audit["missing_files"], [])
+
+        cleaned = self.client.post("/api/storage/cleanup-orphans").json()
+        self.assertEqual(cleaned["deleted_count"], 1)
+        self.assertFalse(orphan_file.exists())
+        self.assertTrue((self.temp_dir / m1["file_path"]).exists())
+
+        # 6. JSON backup export
+        exp = self.client.get("/api/export/json")
+        self.assertEqual(exp.status_code, 200)
+        self.assertIn("attachment; filename=", exp.headers.get("content-disposition", ""))
+        bundle = exp.json()
+        self.assertEqual(bundle["stats"]["archives"], 3)
+        self.assertEqual(bundle["stats"]["media"], 2)
+        self.assertEqual(bundle["stats"]["comments"], 1)
+        a1_exported = next(x for x in bundle["archives"] if x["id"] == a1["id"])
+        self.assertEqual(len(a1_exported["comments"][0]["history"]), 2)
+        self.assertEqual(a1_exported["media"][0]["sha256"], m1["sha256"])
 
 
 if __name__ == "__main__":

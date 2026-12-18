@@ -77,6 +77,12 @@ class UserProfileHistoryResponse(BaseModel):
     recorded_at: datetime
 
 
+class UserStatsResponse(UserResponse):
+    archive_count: int = 0
+    history_count: int = 0
+    previous_usernames: list[str] = Field(default_factory=list)
+
+
 class MediaResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -88,6 +94,7 @@ class MediaResponse(BaseModel):
     width: int | None = None
     height: int | None = None
     size: int | None = None
+    sha256: str | None = None
     spoiler: bool = True
 
 
@@ -112,6 +119,23 @@ class TagResponse(BaseModel):
 
     id: int
     name: str
+
+
+class TagStatsResponse(TagResponse):
+    archive_count: int = 0
+
+
+class TagUpdate(TagCreate):
+    pass
+
+
+class CommentHistoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    comment_id: int
+    content: str
+    created_at: datetime
 
 
 class CommentCreate(BaseModel):
@@ -146,6 +170,13 @@ class CommentResponse(BaseModel):
     content: str
     created_at: datetime
     updated_at: datetime
+    history: list[CommentHistoryResponse] = Field(default_factory=list)
+
+
+class ArchiveUpdate(BaseModel):
+    content: str | None = None
+    tweet_created_at: datetime | None = None
+    clear_tweet_created_at: bool = False
 
 
 class ArchiveCreate(BaseModel):
@@ -260,3 +291,31 @@ class ArchiveResponse(BaseModel):
     saved_at: datetime
     media: list[MediaResponse] = Field(default_factory=list)
     tags: list[TagResponse] = Field(default_factory=list)
+
+
+class StorageOrphanFile(BaseModel):
+    path: str
+    size: int
+
+
+class DuplicateMediaGroup(BaseModel):
+    sha256: str
+    count: int
+    media_ids: list[int]
+    filenames: list[str]
+
+
+class StorageAuditResponse(BaseModel):
+    total_files: int
+    total_bytes: int
+    referenced_files: int
+    orphan_files: list[StorageOrphanFile] = Field(default_factory=list)
+    orphan_bytes: int = 0
+    missing_files: list[str] = Field(default_factory=list)
+    duplicate_media_groups: list[DuplicateMediaGroup] = Field(default_factory=list)
+
+
+class StorageCleanupResponse(BaseModel):
+    deleted_count: int
+    freed_bytes: int
+    deleted_paths: list[str] = Field(default_factory=list)

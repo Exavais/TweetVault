@@ -1,11 +1,21 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from .migrations import extract_tweet_id
-from .models import Archive, ArchiveTag, Comment, Media, Tag, User, UserProfileHistory, utcnow
+from .models import (
+    Archive,
+    ArchiveTag,
+    Comment,
+    CommentHistory,
+    Media,
+    Tag,
+    User,
+    UserProfileHistory,
+    utcnow,
+)
 from .storage import delete_storage_file, storage_file_exists
 
 
@@ -19,6 +29,12 @@ class DuplicateUserError(Exception):
     def __init__(self, twitter_id: str):
         self.twitter_id = twitter_id
         super().__init__(f"User with twitter_id={twitter_id!r} already exists")
+
+
+class DuplicateTagError(Exception):
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f"Tag {name!r} already exists")
 
 
 def _normalize_dt(value: datetime | None) -> datetime | None:
@@ -47,6 +63,42 @@ def get_user_by_twitter_id(db: Session, twitter_id: str) -> User | None:
 
 def list_users(db: Session) -> list[User]:
     return db.query(User).order_by(User.id.asc()).all()
+
+
+def list_users_with_stats(db: Session) -> list[dict]:
+    users = (
+        db.query(User)
+        .options(selectinload(User.profile_history))
+        .order_by(User.id.asc())
+        .all()
+    )
+    counts = dict(
+        db.query(Archive.user_id, func.count(Archive.id))
+        .group_by(Archive.user_id)
+        .all()
+    )
+    items: list[dict] = []
+    for u in users:
+        prev_names: list[str] = []
+        seen = {u.username.lower()}
+        for snap in u.profile_history:
+            if snap.username and snap.username.lower() not in seen:
+                prev_names.append(snap.username)
+                seen.add(snap.username.lower())
+        items.append(
+            {
+                "id": u.id,
+                "twitter_id": u.twitter_id,
+                "username": u.username,
+                "display_name": u.display_name,
+                "avatar_path": u.avatar_path,
+                "archive_count": int(counts.get(u.id, 0)),
+                "history_count": len(u.profile_history),
+                "previous_usernames": prev_names,
+            }
+        )
+    items.sort(key=lambda x: (-x["archive_count"], x["id"]))
+    return items
 
 
 def get_user_profile_history(db: Session, user_id: int) -> list[UserProfileHistory]:
@@ -277,6 +329,7 @@ def create_archive_with_user(
                     width=rec.get("width"),
                     height=rec.get("height"),
                     size=rec.get("size"),
+                    sha256=rec.get("sha256"),
                     spoiler=rec.get("spoiler", True),
                 )
             )
@@ -326,6 +379,27 @@ def get_archive(db: Session, archive_id: int) -> Archive | None:
         .filter(Archive.id == archive_id)
         .first()
     )
+
+
+def update_archive(
+    db: Session,
+    archive_id: int,
+    *,
+    content: str | None = None,
+    tweet_created_at: datetime | None = None,
+    clear_tweet_created_at: bool = False,
+) -> Archive | None:
+    item = get_archive(db, archive_id)
+    if item is None:
+        return None
+    if content is not None:
+        item.content = content
+    if clear_tweet_created_at:
+        item.tweet_created_at = None
+    elif tweet_created_at is not None:
+        item.tweet_created_at = _normalize_dt(tweet_created_at)
+    db.commit()
+    return get_archive(db, archive_id)
 
 
 def delete_archive(db: Session, archive_id: int) -> bool:
@@ -386,6 +460,46 @@ def delete_media(db: Session, media_id: int) -> bool:
 
 def list_all_tags(db: Session) -> list[Tag]:
     return db.query(Tag).order_by(Tag.name.asc()).all()
+
+
+def list_tags_with_stats(db: Session) -> list[dict]:
+    rows = (
+        db.query(Tag.id, Tag.name, func.count(ArchiveTag.archive_id).label("cnt"))
+        .outerjoin(ArchiveTag, Tag.id == ArchiveTag.tag_id)
+        .group_by(Tag.id, Tag.name)
+        .order_by(func.count(ArchiveTag.archive_id).desc(), Tag.name.asc())
+        .all()
+    )
+    return [{"id": tid, "name": name, "archive_count": int(cnt)} for tid, name, cnt in rows]
+
+
+def rename_tag(db: Session, tag_id: int, new_name: str) -> Tag | None:
+    tag = db.query(Tag).filter(Tag.id == tag_id).first()
+    if tag is None:
+        return None
+    if tag.name == new_name:
+        return tag
+    conflict = db.query(Tag).filter(Tag.name == new_name, Tag.id != tag_id).first()
+    if conflict is not None:
+        raise DuplicateTagError(new_name)
+    tag.name = new_name
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise DuplicateTagError(new_name) from exc
+    db.refresh(tag)
+    return tag
+
+
+def delete_tag(db: Session, tag_id: int) -> bool:
+    tag = db.query(Tag).filter(Tag.id == tag_id).first()
+    if tag is None:
+        return False
+    db.query(ArchiveTag).filter(ArchiveTag.tag_id == tag_id).delete()
+    db.delete(tag)
+    db.commit()
+    return True
 
 
 def _get_or_create_tag_in_tx(db: Session, name: str) -> Tag:
@@ -462,28 +576,62 @@ def create_comment(db: Session, archive_id: int, content: str) -> Comment | None
     comment = Comment(archive_id=archive_id, content=content)
     db.add(comment)
     db.commit()
-    db.refresh(comment)
-    return comment
+    return (
+        db.query(Comment)
+        .options(selectinload(Comment.history))
+        .filter(Comment.id == comment.id)
+        .first()
+    )
 
 
 def get_comments(db: Session, archive_id: int) -> list[Comment]:
     return (
         db.query(Comment)
+        .options(selectinload(Comment.history))
         .filter(Comment.archive_id == archive_id)
         .order_by(Comment.created_at.asc(), Comment.id.asc())
         .all()
     )
 
 
-def update_comment(db: Session, comment_id: int, content: str) -> Comment | None:
+def get_comment_history(db: Session, comment_id: int) -> list[CommentHistory] | None:
     comment = db.query(Comment).filter(Comment.id == comment_id).first()
     if comment is None:
         return None
-    comment.content = content
-    comment.updated_at = utcnow()
-    db.commit()
-    db.refresh(comment)
-    return comment
+    return (
+        db.query(CommentHistory)
+        .filter(CommentHistory.comment_id == comment_id)
+        .order_by(CommentHistory.created_at.desc(), CommentHistory.id.desc())
+        .all()
+    )
+
+
+def update_comment(db: Session, comment_id: int, content: str) -> Comment | None:
+    comment = (
+        db.query(Comment)
+        .options(selectinload(Comment.history))
+        .filter(Comment.id == comment_id)
+        .first()
+    )
+    if comment is None:
+        return None
+    if content != comment.content:
+        db.add(
+            CommentHistory(
+                comment_id=comment.id,
+                content=comment.content,
+                created_at=comment.updated_at or comment.created_at or utcnow(),
+            )
+        )
+        comment.content = content
+        comment.updated_at = utcnow()
+        db.commit()
+    return (
+        db.query(Comment)
+        .options(selectinload(Comment.history))
+        .filter(Comment.id == comment_id)
+        .first()
+    )
 
 
 def delete_comment(db: Session, comment_id: int) -> bool:
@@ -581,16 +729,14 @@ def search_archives(
     )
 
 
-def get_timeline(
+def _timeline_base_query(
     db: Session,
     *,
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> list[Archive]:
-    query = db.query(Archive).options(*_archive_loader_options())
+):
+    query = db.query(Archive)
 
     if user_id is not None:
         query = query.filter(Archive.user_id == user_id)
@@ -612,6 +758,32 @@ def get_timeline(
         clean_tag = tag.strip().lstrip("#")
         query = query.filter(Archive.tags.any(Tag.name.ilike(clean_tag)))
 
+    return query
+
+
+def count_timeline(
+    db: Session,
+    *,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+) -> int:
+    return _timeline_base_query(db, author=author, user_id=user_id, tag=tag).count()
+
+
+def get_timeline(
+    db: Session,
+    *,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[Archive]:
+    query = _timeline_base_query(
+        db, author=author, user_id=user_id, tag=tag
+    ).options(*_archive_loader_options())
+
     return (
         query.order_by(
             Archive.tweet_created_at.is_(None).asc(),
@@ -623,3 +795,155 @@ def get_timeline(
         .limit(min(max(1, limit), 500))
         .all()
     )
+
+
+def export_vault_bundle(db: Session) -> dict:
+    users = (
+        db.query(User)
+        .options(selectinload(User.profile_history))
+        .order_by(User.id.asc())
+        .all()
+    )
+    tags = db.query(Tag).order_by(Tag.name.asc()).all()
+    archives = (
+        db.query(Archive)
+        .options(
+            selectinload(Archive.user),
+            selectinload(Archive.media),
+            selectinload(Archive.tags),
+            selectinload(Archive.comments).selectinload(Comment.history),
+        )
+        .order_by(
+            Archive.tweet_created_at.is_(None).asc(),
+            Archive.tweet_created_at.desc(),
+            Archive.id.desc(),
+        )
+        .all()
+    )
+
+    def _iso(dt: datetime | None) -> str | None:
+        return dt.isoformat() if dt else None
+
+    return {
+        "version": "1.0",
+        "exported_at": utcnow().isoformat(),
+        "stats": {
+            "users": len(users),
+            "archives": len(archives),
+            "media": sum(len(a.media) for a in archives),
+            "tags": len(tags),
+            "comments": sum(len(a.comments) for a in archives),
+        },
+        "users": [
+            {
+                "id": u.id,
+                "twitter_id": u.twitter_id,
+                "username": u.username,
+                "display_name": u.display_name,
+                "avatar_path": u.avatar_path,
+                "avatar_source_url": u.avatar_source_url,
+                "profile_history": [
+                    {
+                        "id": h.id,
+                        "username": h.username,
+                        "display_name": h.display_name,
+                        "avatar_path": h.avatar_path,
+                        "recorded_at": _iso(h.recorded_at),
+                    }
+                    for h in u.profile_history
+                ],
+            }
+            for u in users
+        ],
+        "tags": [{"id": t.id, "name": t.name, "created_at": _iso(t.created_at)} for t in tags],
+        "archives": [
+            {
+                "id": a.id,
+                "url": a.url,
+                "tweet_id": a.tweet_id,
+                "user_id": a.user_id,
+                "twitter_id": a.user.twitter_id,
+                "username": a.user.username,
+                "display_name": a.user.display_name,
+                "content": a.content,
+                "tweet_created_at": _iso(a.tweet_created_at),
+                "saved_at": _iso(a.saved_at),
+                "tags": [t.name for t in a.tags],
+                "media": [
+                    {
+                        "id": m.id,
+                        "filename": m.filename,
+                        "file_path": m.file_path,
+                        "thumbnail_path": m.thumbnail_path,
+                        "media_type": m.media_type,
+                        "width": m.width,
+                        "height": m.height,
+                        "size": m.size,
+                        "sha256": m.sha256,
+                        "spoiler": m.spoiler,
+                    }
+                    for m in a.media
+                ],
+                "comments": [
+                    {
+                        "id": c.id,
+                        "content": c.content,
+                        "created_at": _iso(c.created_at),
+                        "updated_at": _iso(c.updated_at),
+                        "history": [
+                            {
+                                "id": ch.id,
+                                "content": ch.content,
+                                "created_at": _iso(ch.created_at),
+                            }
+                            for ch in c.history
+                        ],
+                    }
+                    for c in a.comments
+                ],
+            }
+            for a in archives
+        ],
+    }
+
+
+def collect_referenced_storage_paths(db: Session) -> set[str]:
+    paths: set[str] = set()
+    for fp, tp in db.query(Media.file_path, Media.thumbnail_path).all():
+        if fp:
+            paths.add(fp.replace("\\", "/"))
+        if tp:
+            paths.add(tp.replace("\\", "/"))
+    for (ap,) in db.query(User.avatar_path).filter(User.avatar_path.isnot(None)).all():
+        if ap:
+            paths.add(ap.replace("\\", "/"))
+    for (hap,) in (
+        db.query(UserProfileHistory.avatar_path)
+        .filter(UserProfileHistory.avatar_path.isnot(None))
+        .all()
+    ):
+        if hap:
+            paths.add(hap.replace("\\", "/"))
+    return paths
+
+
+def find_duplicate_media_groups(db: Session) -> list[dict]:
+    rows = (
+        db.query(Media.sha256, Media.id, Media.filename)
+        .filter(Media.sha256.isnot(None))
+        .order_by(Media.sha256.asc(), Media.id.asc())
+        .all()
+    )
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for digest, mid, fname in rows:
+        grouped.setdefault(digest, []).append((mid, fname))
+    return [
+        {
+            "sha256": digest,
+            "count": len(items),
+            "media_ids": [i[0] for i in items],
+            "filenames": [i[1] for i in items],
+        }
+        for digest, items in grouped.items()
+        if len(items) > 1
+    ]

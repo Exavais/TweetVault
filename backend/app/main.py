@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
+import json
 import logging
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
@@ -8,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
-from . import crud
+from . import crud, storage as storage_mod
 from .config import (
     CORS_ORIGINS,
     MAX_MEDIA_PER_ARCHIVE,
@@ -23,19 +24,27 @@ from .schemas import (
     ArchiveCreate,
     ArchiveImport,
     ArchiveResponse,
+    ArchiveUpdate,
     CommentCreate,
+    CommentHistoryResponse,
     CommentResponse,
     CommentUpdate,
     MediaResponse,
     MediaSpoilerUpdate,
     PreviewMediaItem,
+    StorageAuditResponse,
+    StorageCleanupResponse,
+    StorageOrphanFile,
     TagCreate,
     TagResponse,
+    TagStatsResponse,
+    TagUpdate,
     TweetPreviewRequest,
     TweetPreviewResponse,
     UserCreate,
     UserProfileHistoryResponse,
     UserResponse,
+    UserStatsResponse,
     UserUpdate,
 )
 from .storage import (
@@ -85,6 +94,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count", "Content-Disposition"],
 )
 
 app.mount(
@@ -123,6 +133,11 @@ def create_user(payload: UserCreate, db: Session = Depends(get_db)):
 @app.get("/api/users", response_model=list[UserResponse])
 def list_users(db: Session = Depends(get_db)):
     return crud.list_users(db)
+
+
+@app.get("/api/users/stats", response_model=list[UserStatsResponse])
+def list_user_stats(db: Session = Depends(get_db)):
+    return crud.list_users_with_stats(db)
 
 
 @app.get("/api/users/{user_id}", response_model=UserResponse)
@@ -451,6 +466,7 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
                         "width": info.width,
                         "height": info.height,
                         "size": info.size,
+                        "sha256": info.sha256,
                         "spoiler": item.spoiler,
                     }
                 except Exception as exc:
@@ -514,6 +530,24 @@ def get_archive(archive_id: int, db: Session = Depends(get_db)):
     return archive
 
 
+@app.patch("/api/archives/{archive_id}", response_model=ArchiveResponse)
+def update_archive(
+    archive_id: int,
+    payload: ArchiveUpdate,
+    db: Session = Depends(get_db),
+):
+    archive = crud.update_archive(
+        db,
+        archive_id,
+        content=payload.content,
+        tweet_created_at=payload.tweet_created_at,
+        clear_tweet_created_at=payload.clear_tweet_created_at,
+    )
+    if archive is None:
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return archive
+
+
 @app.delete("/api/archives/{archive_id}")
 def delete_archive(archive_id: int, db: Session = Depends(get_db)):
     deleted = crud.delete_archive(db, archive_id)
@@ -556,6 +590,7 @@ def upload_media(
         width=saved.width,
         height=saved.height,
         size=saved.size,
+        sha256=saved.sha256,
         spoiler=spoiler,
     )
     db.add(media)
@@ -606,6 +641,30 @@ def delete_media(media_id: int, db: Session = Depends(get_db)):
 @app.get("/api/tags", response_model=list[TagResponse])
 def list_all_tags(db: Session = Depends(get_db)):
     return crud.list_all_tags(db)
+
+
+@app.get("/api/tags/stats", response_model=list[TagStatsResponse])
+def list_tag_stats(db: Session = Depends(get_db)):
+    return crud.list_tags_with_stats(db)
+
+
+@app.patch("/api/tags/{tag_id}", response_model=TagResponse)
+def rename_tag(tag_id: int, payload: TagUpdate, db: Session = Depends(get_db)):
+    try:
+        tag = crud.rename_tag(db, tag_id, payload.name)
+    except crud.DuplicateTagError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if tag is None:
+        raise HTTPException(status_code=404, detail="Tag not found")
+    return tag
+
+
+@app.delete("/api/tags/{tag_id}")
+def delete_tag_global(tag_id: int, db: Session = Depends(get_db)):
+    deleted = crud.delete_tag(db, tag_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Tag not found")
+    return {"message": "deleted", "id": tag_id}
 
 
 @app.post("/api/archives/{archive_id}/tags", response_model=TagResponse)
@@ -665,6 +724,14 @@ def update_comment(
     return result
 
 
+@app.get("/api/comments/{comment_id}/history", response_model=list[CommentHistoryResponse])
+def get_comment_history(comment_id: int, db: Session = Depends(get_db)):
+    history = crud.get_comment_history(db, comment_id)
+    if history is None:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return history
+
+
 @app.delete("/api/comments/{comment_id}")
 def remove_comment(comment_id: int, db: Session = Depends(get_db)):
     deleted = crud.delete_comment(db, comment_id)
@@ -709,6 +776,7 @@ def search(
 
 @app.get("/api/timeline", response_model=list[ArchiveResponse])
 def timeline(
+    response: Response,
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
@@ -716,6 +784,8 @@ def timeline(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
+    total = crud.count_timeline(db, author=author, user_id=user_id, tag=tag)
+    response.headers["X-Total-Count"] = str(total)
     return crud.get_timeline(
         db,
         author=author,
@@ -723,4 +793,75 @@ def timeline(
         tag=tag,
         limit=limit,
         offset=offset,
+    )
+
+
+# ---- Export & Storage Maintenance ----
+
+
+@app.get("/api/export/json")
+def export_json(db: Session = Depends(get_db)):
+    bundle = crud.export_vault_bundle(db)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    payload = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+    return Response(
+        content=payload,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="tweetvault-backup-{stamp}.json"',
+        },
+    )
+
+
+def _scan_storage_audit(db: Session) -> StorageAuditResponse:
+    referenced = crud.collect_referenced_storage_paths(db)
+    backend_root = storage_mod.BACKEND_DIR.resolve()
+    disk_files: dict[str, int] = {}
+
+    for folder in (storage_mod.MEDIA_DIR, storage_mod.AVATAR_DIR, storage_mod.THUMBNAIL_DIR):
+        if not folder.exists():
+            continue
+        for p in folder.rglob("*"):
+            if p.is_file():
+                rel = p.resolve().relative_to(backend_root).as_posix()
+                disk_files[rel] = p.stat().st_size
+
+    orphans = [
+        StorageOrphanFile(path=rel, size=size)
+        for rel, size in sorted(disk_files.items())
+        if rel not in referenced
+    ]
+    missing = sorted(rel for rel in referenced if rel not in disk_files)
+    dup_groups = crud.find_duplicate_media_groups(db)
+
+    return StorageAuditResponse(
+        total_files=len(disk_files),
+        total_bytes=sum(disk_files.values()),
+        referenced_files=len(referenced),
+        orphan_files=orphans,
+        orphan_bytes=sum(o.size for o in orphans),
+        missing_files=missing,
+        duplicate_media_groups=dup_groups,
+    )
+
+
+@app.get("/api/storage/audit", response_model=StorageAuditResponse)
+def audit_storage(db: Session = Depends(get_db)):
+    return _scan_storage_audit(db)
+
+
+@app.post("/api/storage/cleanup-orphans", response_model=StorageCleanupResponse)
+def cleanup_storage_orphans(db: Session = Depends(get_db)):
+    audit = _scan_storage_audit(db)
+    deleted_paths: list[str] = []
+    freed_bytes = 0
+    for item in audit.orphan_files:
+        delete_storage_file(item.path)
+        if not storage_file_exists(item.path):
+            deleted_paths.append(item.path)
+            freed_bytes += item.size
+    return StorageCleanupResponse(
+        deleted_count=len(deleted_paths),
+        freed_bytes=freed_bytes,
+        deleted_paths=deleted_paths,
     )

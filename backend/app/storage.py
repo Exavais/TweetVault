@@ -64,6 +64,7 @@ class SavedMediaInfo:
     size: int
     width: int | None
     height: int | None
+    sha256: str | None = None
 
 
 def sanitize_filename(raw_name: str | None, fallback_ext: str = "") -> str:
@@ -327,6 +328,7 @@ def save_media_upload(file: UploadFile) -> SavedMediaInfo:
         size=size,
         width=width,
         height=height,
+        sha256=file_sha256(dest_path),
     )
 
 
@@ -540,6 +542,7 @@ def download_remote_file(
         size=size,
         width=width,
         height=height,
+        sha256=file_sha256(dest_path),
     )
 
 

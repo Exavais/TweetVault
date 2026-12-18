@@ -7,7 +7,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 from .config import BACKEND_DIR
-from .storage import get_image_dimensions
+from .storage import file_sha256, get_image_dimensions
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,11 @@ def run_startup_migrations(engine: Engine) -> None:
 
     if "archives" in tables and "tweet_id" not in archive_cols:
         needs_backup = True
-    if "media" in tables and ("width" not in media_cols or "height" not in media_cols):
+    if "media" in tables and (
+        "width" not in media_cols
+        or "height" not in media_cols
+        or "sha256" not in media_cols
+    ):
         needs_backup = True
     if "users" in tables and "avatar_source_url" not in user_cols:
         needs_backup = True
@@ -134,12 +138,14 @@ def run_startup_migrations(engine: Engine) -> None:
                 )
             )
 
-        # 3. Media: add width/height, normalize media_type, backfill image dimensions
+        # 3. Media: add width/height/sha256, normalize media_type, backfill image dimensions & hashes
         if "media" in tables:
             if "width" not in media_cols:
                 conn.execute(text("ALTER TABLE media ADD COLUMN width INTEGER"))
             if "height" not in media_cols:
                 conn.execute(text("ALTER TABLE media ADD COLUMN height INTEGER"))
+            if "sha256" not in media_cols:
+                conn.execute(text("ALTER TABLE media ADD COLUMN sha256 VARCHAR(64)"))
 
             conn.execute(
                 text("UPDATE media SET media_type = 'image' WHERE LOWER(media_type) LIKE 'image/%'")
@@ -173,6 +179,19 @@ def run_startup_migrations(engine: Engine) -> None:
                         conn.execute(
                             text("UPDATE media SET width = :w, height = :h WHERE id = :id"),
                             {"w": w, "h": h, "id": media_id},
+                        )
+
+            hash_rows = conn.execute(
+                text("SELECT id, file_path FROM media WHERE sha256 IS NULL")
+            ).fetchall()
+            for media_id, rel_path in hash_rows:
+                full_path = BACKEND_DIR / rel_path
+                if full_path.exists():
+                    digest = file_sha256(full_path)
+                    if digest:
+                        conn.execute(
+                            text("UPDATE media SET sha256 = :h WHERE id = :id"),
+                            {"h": digest, "id": media_id},
                         )
 
         # 4. ArchiveTag: deduplicate and add unique index
