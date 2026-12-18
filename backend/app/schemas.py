@@ -66,6 +66,17 @@ class UserResponse(BaseModel):
     avatar_path: str | None = None
 
 
+class UserProfileHistoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int
+    username: str
+    display_name: str | None = None
+    avatar_path: str | None = None
+    recorded_at: datetime
+
+
 class MediaResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

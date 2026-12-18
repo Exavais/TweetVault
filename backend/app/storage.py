@@ -1,11 +1,14 @@
+from collections import OrderedDict
+import hashlib
 import logging
 import mimetypes
 import re
 import shutil
 import struct
 import subprocess
+import threading
+import time
 import urllib.parse
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,9 +28,9 @@ from .config import (
     REMOTE_FETCH_TIMEOUT,
     STORAGE_DIR,
     THUMBNAIL_DIR,
-    TWEETVAULT_PROXY,
     ensure_storage_dirs,
 )
+from .http_client import UnsafeURLError, fetch_url_bytes, stream_url
 
 logger = logging.getLogger(__name__)
 
@@ -344,39 +347,71 @@ def save_avatar_upload(file: UploadFile, user_id: int) -> str:
     return dest_path.relative_to(BACKEND_DIR).as_posix()
 
 
-def _build_remote_opener() -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = []
-    if TWEETVAULT_PROXY:
-        handlers.append(
-            urllib.request.ProxyHandler(
-                {
-                    "http": TWEETVAULT_PROXY,
-                    "https": TWEETVAULT_PROXY,
-                }
-            )
-        )
-    return urllib.request.build_opener(*handlers)
+PREVIEW_CACHE_MAX_ITEMS = 64
+PREVIEW_CACHE_TTL_SECONDS = 300.0
+_PREVIEW_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+
+
+def file_sha256(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def storage_file_exists(rel_path: str | None) -> bool:
+    if not rel_path:
+        return False
+    try:
+        target = (BACKEND_DIR / rel_path).resolve()
+        storage_root = STORAGE_DIR.resolve()
+        return storage_root in target.parents and target.is_file()
+    except Exception:
+        return False
+
+
+def storage_file_sha256(rel_path: str | None) -> str | None:
+    if not storage_file_exists(rel_path):
+        return None
+    assert rel_path is not None
+    return file_sha256((BACKEND_DIR / rel_path).resolve())
+
+
+def _to_preview_thumbnail_url(raw_url: str) -> str:
+    """For X media CDN images, request the lightweight 'small' variant for fast import preview."""
+    parsed = urllib.parse.urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if host == "pbs.twimg.com" and parsed.path.startswith("/media/"):
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        qs["name"] = ["small"]
+        new_query = urllib.parse.urlencode(qs, doseq=True)
+        return urllib.parse.urlunparse(parsed._replace(query=new_query))
+    return raw_url
 
 
 def _download_thumbnail_fallback(url: str, video_stem: str) -> tuple[str | None, int | None, int | None]:
     """Download a remote thumbnail image when FFmpeg frame extraction fails."""
     try:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            return None, None, None
-        opener = _build_remote_opener()
-        req = urllib.request.Request(url, headers={"User-Agent": "TweetVault/0.2"})
-        with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
-            content_type = resp.headers.get("Content-Type")
-            raw_name = Path(urllib.parse.unquote(parsed.path)).name or "thumb.jpg"
-            header = resp.read(65536)
+        with stream_url(url, timeout=REMOTE_FETCH_TIMEOUT) as (_status, headers, final_url, read_chunk):
+            content_type = headers.get("content-type")
+            parsed_final = urllib.parse.urlparse(final_url)
+            raw_name = Path(urllib.parse.unquote(parsed_final.path)).name or "thumb.jpg"
+            header = read_chunk(65536)
             if not header:
                 return None, None, None
             media_type, ext = detect_media_type(raw_name, content_type, header)
             if media_type != "image":
                 return None, None, None
             dest_path = THUMBNAIL_DIR / f"{video_stem}{ext}"
-            _write_stream_checked(resp.read, dest_path, MAX_IMAGE_SIZE, initial_chunk=header)
+            _write_stream_checked(read_chunk, dest_path, MAX_IMAGE_SIZE, initial_chunk=header)
         w, h = get_image_dimensions(dest_path)
         return dest_path.relative_to(BACKEND_DIR).as_posix(), w, h
     except Exception:
@@ -385,37 +420,40 @@ def _download_thumbnail_fallback(url: str, video_stem: str) -> tuple[str | None,
 
 
 def fetch_preview_image(url: str) -> tuple[bytes, str]:
-    """SSRF-safe image fetcher strictly limited to X/Twitter CDN hosts for import preview."""
-    parsed = urllib.parse.urlparse((url or "").strip())
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in ALLOWED_PREVIEW_PROXY_HOSTS:
-        raise StorageValidationError("Preview proxy only allows HTTPS images from X CDN hosts")
+    """SSRF-safe, cached, IPv4-first image fetcher strictly limited to X/Twitter CDN hosts."""
+    cleaned = (url or "").strip()
+    target_url = _to_preview_thumbnail_url(cleaned)
+    now = time.monotonic()
 
-    opener = _build_remote_opener()
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "TweetVault/0.2",
-            "Accept": "image/*",
-        },
-    )
-    with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
-        content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_AVATAR_SIZE:
-                raise StorageValidationError("Preview image exceeds maximum allowed size")
-            chunks.append(chunk)
+    with _PREVIEW_CACHE_LOCK:
+        cached = _PREVIEW_CACHE.get(target_url)
+        if cached is not None:
+            ts, cached_bytes, cached_mime = cached
+            if now - ts <= PREVIEW_CACHE_TTL_SECONDS:
+                _PREVIEW_CACHE.move_to_end(target_url)
+                return cached_bytes, cached_mime
+            del _PREVIEW_CACHE[target_url]
 
-    data = b"".join(chunks)
+    try:
+        res = fetch_url_bytes(
+            target_url,
+            headers={"Accept": "image/*"},
+            timeout=REMOTE_FETCH_TIMEOUT,
+            max_bytes=MAX_AVATAR_SIZE,
+            allowed_hosts=ALLOWED_PREVIEW_PROXY_HOSTS,
+            require_https=True,
+        )
+    except UnsafeURLError as exc:
+        raise StorageValidationError(str(exc)) from exc
+    except ValueError as exc:
+        raise StorageValidationError(str(exc)) from exc
+
+    data = res.body
     if not data:
         raise StorageValidationError("Preview image is empty")
 
+    content_type = (res.headers.get("content-type") or "").split(";")[0].strip().lower()
+    parsed = urllib.parse.urlparse(res.final_url)
     media_type, ext = detect_media_type(Path(parsed.path).name, content_type, data[:65536])
     if media_type != "image":
         raise StorageValidationError("Preview proxy only serves image files")
@@ -427,7 +465,15 @@ def fetch_preview_image(url: str) -> tuple[bytes, str]:
         ".gif": "image/gif",
         ".webp": "image/webp",
     }
-    return data, ext_to_mime.get(ext, content_type or "image/jpeg")
+    mime = ext_to_mime.get(ext, content_type or "image/jpeg")
+
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE[target_url] = (now, data, mime)
+        _PREVIEW_CACHE.move_to_end(target_url)
+        while len(_PREVIEW_CACHE) > PREVIEW_CACHE_MAX_ITEMS:
+            _PREVIEW_CACHE.popitem(last=False)
+
+    return data, mime
 
 
 def download_remote_file(
@@ -437,43 +483,38 @@ def download_remote_file(
     user_id: int | None = None,
     fallback_thumbnail_url: str | None = None,
 ) -> SavedMediaInfo:
-    """Download a remote image/video or avatar locally with validation."""
+    """Download a remote image/video or avatar locally with IPv4-first pooling and SSRF validation."""
     ensure_storage_dirs()
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise StorageValidationError("Only http and https URLs are supported")
+    try:
+        with stream_url(url, timeout=REMOTE_FETCH_TIMEOUT) as (_status, headers, final_url, read_chunk):
+            content_type = headers.get("content-type")
+            parsed_final = urllib.parse.urlparse(final_url)
+            raw_name = Path(urllib.parse.unquote(parsed_final.path)).name or "remote_file"
+            header = read_chunk(65536)
+            if not header:
+                raise StorageValidationError("Remote file is empty")
 
-    opener = _build_remote_opener()
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "TweetVault/0.2"},
-    )
-    with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
-        content_type = resp.headers.get("Content-Type")
-        raw_name = Path(urllib.parse.unquote(parsed.path)).name or "remote_file"
-        header = resp.read(65536)
-        if not header:
-            raise StorageValidationError("Remote file is empty")
+            media_type, ext = detect_media_type(raw_name, content_type, header)
+            if is_avatar and media_type != "image":
+                raise StorageValidationError("Avatar URL must point to an image")
 
-        media_type, ext = detect_media_type(raw_name, content_type, header)
-        if is_avatar and media_type != "image":
-            raise StorageValidationError("Avatar URL must point to an image")
+            if is_avatar:
+                max_size = MAX_AVATAR_SIZE
+                target_dir = AVATAR_DIR
+                stored_name = f"user_{user_id or 'import'}_{uuid.uuid4().hex[:8]}{ext}"
+                clean_name = stored_name
+            else:
+                max_size = MAX_VIDEO_SIZE if media_type == "video" else MAX_IMAGE_SIZE
+                target_dir = MEDIA_DIR
+                clean_name = sanitize_filename(raw_name, fallback_ext=ext)
+                if not Path(clean_name).suffix:
+                    clean_name = f"{clean_name}{ext}"
+                stored_name = f"{uuid.uuid4().hex[:12]}_{clean_name}"
 
-        if is_avatar:
-            max_size = MAX_AVATAR_SIZE
-            target_dir = AVATAR_DIR
-            stored_name = f"user_{user_id or 'import'}_{uuid.uuid4().hex[:8]}{ext}"
-            clean_name = stored_name
-        else:
-            max_size = MAX_VIDEO_SIZE if media_type == "video" else MAX_IMAGE_SIZE
-            target_dir = MEDIA_DIR
-            clean_name = sanitize_filename(raw_name, fallback_ext=ext)
-            if not Path(clean_name).suffix:
-                clean_name = f"{clean_name}{ext}"
-            stored_name = f"{uuid.uuid4().hex[:12]}_{clean_name}"
-
-        dest_path = target_dir / stored_name
-        size = _write_stream_checked(resp.read, dest_path, max_size, initial_chunk=header)
+            dest_path = target_dir / stored_name
+            size = _write_stream_checked(read_chunk, dest_path, max_size, initial_chunk=header)
+    except UnsafeURLError as exc:
+        raise StorageValidationError(str(exc)) from exc
 
     rel_path = dest_path.relative_to(BACKEND_DIR).as_posix()
     width: int | None = None

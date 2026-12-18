@@ -725,6 +725,156 @@ class TweetVaultAPITestCase(unittest.TestCase):
         self.assertEqual(len(self.client.get("/api/archives").json()), 0)
         self.assertEqual(len(self.client.get("/api/users").json()), 0)
 
+    def test_avatar_dedup_update_and_user_profile_history_search(self):
+        avatar_v1_bytes = make_png_bytes(32, 32)
+        avatar_v2_bytes = make_png_bytes(48, 48)
+        download_calls: list[str] = []
+
+        def fake_download(url: str, *, is_avatar: bool = False, user_id=None, fallback_thumbnail_url=None):
+            download_calls.append(url)
+            self.config_mod.ensure_storage_dirs()
+            if "v1" in url:
+                raw = avatar_v1_bytes
+            else:
+                raw = avatar_v2_bytes
+            name = f"av_{len(download_calls)}.png"
+            dest = self.test_storage / "avatars" / name
+            dest.write_bytes(raw)
+            return self.storage_mod.SavedMediaInfo(
+                filename=name,
+                file_path=f"storage/avatars/{name}",
+                thumbnail_path=None,
+                media_type="image",
+                size=len(raw),
+                width=32,
+                height=32,
+            )
+
+        with patch.object(self.main_mod, "download_remote_file", side_effect=fake_download):
+            # 1. Initial archive downloads v1 avatar
+            r1 = self.client.post(
+                "/api/archives/import",
+                json_body={
+                    "url": "https://x.com/old_handle/status/70001",
+                    "twitter_id": "hist_user_1",
+                    "username": "old_handle",
+                    "display_name": "Old Nick",
+                    "avatar_url": "https://pbs.twimg.com/profile_images/v1.png",
+                    "content": "Post 1 under old identity",
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+            a1 = r1.json()
+            uid = a1["user"]["id"]
+            v1_path = a1["user"]["avatar_path"]
+            self.assertEqual(len(download_calls), 1)
+            self.assertTrue((self.temp_dir / v1_path).exists())
+
+            # 2. Second archive with SAME avatar_url must skip avatar download
+            r2 = self.client.post(
+                "/api/archives/import",
+                json_body={
+                    "url": "https://x.com/old_handle/status/70002",
+                    "twitter_id": "hist_user_1",
+                    "username": "old_handle",
+                    "display_name": "Old Nick",
+                    "avatar_url": "https://pbs.twimg.com/profile_images/v1.png",
+                    "content": "Post 2 same avatar",
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(len(download_calls), 1)
+            self.assertEqual(r2.json()["user"]["avatar_path"], v1_path)
+
+            # 3. Third archive: author changed username, display_name, AND avatar -> downloads v2 and keeps v1 on disk
+            r3 = self.client.post(
+                "/api/archives/import",
+                json_body={
+                    "url": "https://x.com/new_handle/status/70003",
+                    "twitter_id": "hist_user_1",
+                    "username": "new_handle",
+                    "display_name": "New Nick",
+                    "avatar_url": "https://pbs.twimg.com/profile_images/v2.png",
+                    "content": "Post 3 after full rebrand",
+                },
+            )
+            self.assertEqual(r3.status_code, 200)
+            v2_path = r3.json()["user"]["avatar_path"]
+            self.assertEqual(len(download_calls), 2)
+            self.assertNotEqual(v2_path, v1_path)
+            self.assertTrue((self.temp_dir / v1_path).exists())
+            self.assertTrue((self.temp_dir / v2_path).exists())
+
+            # 4. Fourth archive: different URL but identical image bytes -> deduped by SHA-256
+            r4 = self.client.post(
+                "/api/archives/import",
+                json_body={
+                    "url": "https://x.com/new_handle/status/70004",
+                    "twitter_id": "hist_user_1",
+                    "username": "new_handle",
+                    "display_name": "New Nick",
+                    "avatar_url": "https://pbs.twimg.com/profile_images/v2_cdn_alias.png",
+                    "content": "Post 4 same avatar bytes via alias URL",
+                },
+            )
+            self.assertEqual(r4.status_code, 200)
+            self.assertEqual(r4.json()["user"]["avatar_path"], v2_path)
+
+        # Profile history contains both snapshots (newest first)
+        hist = self.client.get(f"/api/users/{uid}/history").json()
+        self.assertEqual(len(hist), 2)
+        self.assertEqual(hist[0]["username"], "new_handle")
+        self.assertEqual(hist[0]["display_name"], "New Nick")
+        self.assertEqual(hist[0]["avatar_path"], v2_path)
+        self.assertEqual(hist[1]["username"], "old_handle")
+        self.assertEqual(hist[1]["display_name"], "Old Nick")
+        self.assertEqual(hist[1]["avatar_path"], v1_path)
+
+        # Searching by OLD or NEW username/display_name returns ALL 4 archives
+        for q in ("old_handle", "Old Nick", "new_handle", "New Nick"):
+            found = self.client.get("/api/search", params={"author": q}).json()
+            self.assertEqual(len(found), 4, f"Expected all 4 archives when searching author={q!r}")
+
+        # Timeline filtering by old_handle or user_id returns ALL 4 archives
+        tl_old = self.client.get("/api/timeline", params={"author": "old_handle"}).json()
+        self.assertEqual(len(tl_old), 4)
+        tl_uid = self.client.get("/api/timeline", params={"user_id": uid}).json()
+        self.assertEqual(len(tl_uid), 4)
+
+    def test_ssrf_validation_tun_fake_ip_and_preview_small_url(self):
+        import ipaddress
+        from app.http_client import UnsafeURLError, _is_ip_allowed, validate_outbound_url
+        from app.storage import _to_preview_thumbnail_url
+
+        for unsafe in (
+            "http://127.0.0.1:8000/api/health",
+            "http://localhost/secret",
+            "http://192.168.1.1/admin",
+            "http://10.0.0.1/internal",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/loopback",
+            "https://user:pass@pbs.twimg.com/media/a.jpg",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(UnsafeURLError, msg=f"Should reject {unsafe}"):
+                validate_outbound_url(unsafe)
+
+        # Clash TUN fake-IP and public IP allowed; private/loopback/mapped loopback rejected
+        self.assertTrue(_is_ip_allowed(ipaddress.ip_address("198.18.0.67")))
+        self.assertTrue(_is_ip_allowed(ipaddress.ip_address("1.1.1.1")))
+        for bad_ip in ("127.0.0.1", "10.0.0.2", "172.16.0.1", "192.168.0.5", "169.254.169.254", "::1", "::ffff:127.0.0.1"):
+            self.assertFalse(_is_ip_allowed(ipaddress.ip_address(bad_ip)), f"Should block IP {bad_ip}")
+
+        # Preview media URL automatically uses 'small' variant for X media CDN
+        self.assertEqual(
+            _to_preview_thumbnail_url("https://pbs.twimg.com/media/AbCdEf.jpg"),
+            "https://pbs.twimg.com/media/AbCdEf.jpg?name=small",
+        )
+        self.assertEqual(
+            _to_preview_thumbnail_url("https://pbs.twimg.com/profile_images/1/av.jpg"),
+            "https://pbs.twimg.com/profile_images/1/av.jpg",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

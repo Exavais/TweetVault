@@ -53,8 +53,34 @@ class User(Base):
     username = Column(String, nullable=False, index=True)
     display_name = Column(String, nullable=True)
     avatar_path = Column(String, nullable=True)
+    avatar_source_url = Column(String, nullable=True)
 
     archives = relationship("Archive", back_populates="user")
+    profile_history = relationship(
+        "UserProfileHistory",
+        back_populates="user",
+        order_by="desc(UserProfileHistory.recorded_at), desc(UserProfileHistory.id)",
+        cascade="all, delete-orphan",
+    )
+
+
+class UserProfileHistory(Base):
+    __tablename__ = "user_profile_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    username = Column(String, nullable=False, index=True)
+    display_name = Column(String, nullable=True, index=True)
+    avatar_path = Column(String, nullable=True)
+    avatar_source_url = Column(String, nullable=True)
+    recorded_at = Column(UTCDateTime, nullable=False, default=utcnow)
+
+    user = relationship("User", back_populates="profile_history")
 
 
 class Archive(Base):

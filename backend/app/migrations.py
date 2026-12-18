@@ -47,10 +47,13 @@ def run_startup_migrations(engine: Engine) -> None:
     needs_backup = False
     archive_cols = {c["name"] for c in insp.get_columns("archives")} if "archives" in tables else set()
     media_cols = {c["name"] for c in insp.get_columns("media")} if "media" in tables else set()
+    user_cols = {c["name"] for c in insp.get_columns("users")} if "users" in tables else set()
 
     if "archives" in tables and "tweet_id" not in archive_cols:
         needs_backup = True
     if "media" in tables and ("width" not in media_cols or "height" not in media_cols):
+        needs_backup = True
+    if "users" in tables and "avatar_source_url" not in user_cols:
         needs_backup = True
 
     if needs_backup:
@@ -85,8 +88,11 @@ def run_startup_migrations(engine: Engine) -> None:
                 )
             )
 
-        # 2. Users: ensure non-empty unique twitter_id
+        # 2. Users: ensure non-empty unique twitter_id and avatar_source_url
         if "users" in tables:
+            if "avatar_source_url" not in user_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN avatar_source_url VARCHAR"))
+
             empty_users = conn.execute(
                 text("SELECT id FROM users WHERE twitter_id IS NULL OR TRIM(twitter_id) = ''")
             ).fetchall()
@@ -182,5 +188,19 @@ def run_startup_migrations(engine: Engine) -> None:
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_archive_tag "
                     "ON archive_tags (archive_id, tag_id)"
+                )
+            )
+
+        # 5. UserProfileHistory: backfill initial snapshot for existing users
+        if "users" in tables and "user_profile_history" in tables:
+            conn.execute(
+                text(
+                    "INSERT INTO user_profile_history "
+                    "(user_id, username, display_name, avatar_path, avatar_source_url, recorded_at) "
+                    "SELECT u.id, u.username, u.display_name, u.avatar_path, u.avatar_source_url, CURRENT_TIMESTAMP "
+                    "FROM users u "
+                    "WHERE NOT EXISTS ("
+                    "  SELECT 1 FROM user_profile_history h WHERE h.user_id = u.id"
+                    ")"
                 )
             )

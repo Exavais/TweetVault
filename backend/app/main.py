@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
@@ -8,7 +9,13 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from . import crud
-from .config import CORS_ORIGINS, MAX_MEDIA_PER_ARCHIVE, STORAGE_DIR, ensure_storage_dirs
+from .config import (
+    CORS_ORIGINS,
+    MAX_MEDIA_PER_ARCHIVE,
+    MEDIA_DOWNLOAD_CONCURRENCY,
+    STORAGE_DIR,
+    ensure_storage_dirs,
+)
 from .database import Base, engine, get_db
 from .migrations import extract_tweet_id, run_startup_migrations
 from .models import Media
@@ -27,6 +34,7 @@ from .schemas import (
     TweetPreviewRequest,
     TweetPreviewResponse,
     UserCreate,
+    UserProfileHistoryResponse,
     UserResponse,
     UserUpdate,
 )
@@ -37,6 +45,8 @@ from .storage import (
     fetch_preview_image,
     save_avatar_upload,
     save_media_upload,
+    storage_file_exists,
+    storage_file_sha256,
 )
 from .tweet_parser import (
     TweetNotFoundError,
@@ -123,6 +133,13 @@ def get_user(user_id: int, db: Session = Depends(get_db)):
     return user
 
 
+@app.get("/api/users/{user_id}/history", response_model=list[UserProfileHistoryResponse])
+def get_user_history(user_id: int, db: Session = Depends(get_db)):
+    if crud.get_user(db, user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return crud.get_user_profile_history(db, user_id)
+
+
 @app.patch("/api/users/{user_id}", response_model=UserResponse)
 def update_user(user_id: int, payload: UserUpdate, db: Session = Depends(get_db)):
     user = crud.update_user(
@@ -151,9 +168,12 @@ def upload_avatar(
     except StorageValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    old_path = user.avatar_path
+    crud.record_user_profile_snapshot_in_tx(db, user)
     user.avatar_path = new_path
+    user.avatar_source_url = None
     try:
+        db.flush()
+        crud.record_user_profile_snapshot_in_tx(db, user)
         db.commit()
         db.refresh(user)
     except Exception:
@@ -161,22 +181,76 @@ def upload_avatar(
         delete_storage_file(new_path)
         raise
 
-    if old_path and old_path != new_path:
-        delete_storage_file(old_path)
-
     return user
 
 
 # ---- Archives ----
 
 
+def _prepare_avatar_plan(
+    db: Session,
+    twitter_id: str,
+    avatar_url: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (reusable_avatar_path, existing_avatar_path, existing_avatar_hash) on main thread."""
+    if not avatar_url:
+        return None, None, None
+    existing_user = crud.get_user_by_twitter_id(db, twitter_id)
+    if existing_user is None:
+        return None, None, None
+
+    reusable = crud.find_reusable_avatar_path(db, existing_user, avatar_url)
+    if reusable:
+        return reusable, existing_user.avatar_path, None
+
+    if existing_user.avatar_path and storage_file_exists(existing_user.avatar_path):
+        existing_hash = storage_file_sha256(existing_user.avatar_path)
+        return None, existing_user.avatar_path, existing_hash
+
+    return None, None, None
+
+
+def _dedupe_downloaded_avatar(
+    downloaded_path: str,
+    existing_avatar_path: str | None,
+    existing_avatar_hash: str | None,
+) -> tuple[str, bool]:
+    """Return (final_avatar_path, is_newly_kept_file). Deletes redundant identical avatar downloads."""
+    if existing_avatar_path and existing_avatar_hash:
+        new_hash = storage_file_sha256(downloaded_path)
+        if new_hash and new_hash == existing_avatar_hash:
+            delete_storage_file(downloaded_path)
+            return existing_avatar_path, False
+    return downloaded_path, True
+
+
 @app.post("/api/archives", response_model=ArchiveResponse)
 def create_archive(payload: ArchiveCreate, db: Session = Depends(get_db)):
-    downloaded_avatar: str | None = None
-    if payload.avatar_url:
+    resolved_tweet_id = payload.tweet_id or extract_tweet_id(payload.url)
+    existing = crud.find_existing_archive(db, url=payload.url, tweet_id=resolved_tweet_id)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Tweet is already archived",
+                "existing_archive_id": existing.id,
+            },
+        )
+
+    reusable_avatar, existing_avatar_path, existing_avatar_hash = _prepare_avatar_plan(
+        db, payload.twitter_id, payload.avatar_url
+    )
+    final_avatar_path: str | None = reusable_avatar
+    newly_saved_avatar: str | None = None
+
+    if payload.avatar_url and not reusable_avatar:
         try:
             info = download_remote_file(payload.avatar_url, is_avatar=True)
-            downloaded_avatar = info.file_path
+            final_avatar_path, kept_new = _dedupe_downloaded_avatar(
+                info.file_path, existing_avatar_path, existing_avatar_hash
+            )
+            if kept_new:
+                newly_saved_avatar = final_avatar_path
         except Exception as exc:
             logger.warning("Failed to download avatar from %s: %s", payload.avatar_url, exc)
 
@@ -184,17 +258,18 @@ def create_archive(payload: ArchiveCreate, db: Session = Depends(get_db)):
         return crud.create_archive_with_user(
             db,
             url=payload.url,
-            tweet_id=payload.tweet_id,
+            tweet_id=resolved_tweet_id,
             twitter_id=payload.twitter_id,
             username=payload.username,
             display_name=payload.display_name,
             content=payload.content,
             tweet_created_at=payload.tweet_created_at,
-            avatar_path=downloaded_avatar,
+            avatar_path=final_avatar_path,
+            avatar_source_url=payload.avatar_url if final_avatar_path else None,
         )
     except crud.DuplicateArchiveError as exc:
-        if downloaded_avatar:
-            delete_storage_file(downloaded_avatar)
+        if newly_saved_avatar:
+            delete_storage_file(newly_saved_avatar)
         raise HTTPException(
             status_code=409,
             detail={
@@ -203,8 +278,8 @@ def create_archive(payload: ArchiveCreate, db: Session = Depends(get_db)):
             },
         ) from exc
     except Exception:
-        if downloaded_avatar:
-            delete_storage_file(downloaded_avatar)
+        if newly_saved_avatar:
+            delete_storage_file(newly_saved_avatar)
         raise
 
 
@@ -314,46 +389,83 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             },
         )
 
-    saved_files: list[str] = []
-    downloaded_avatar: str | None = None
-    if payload.avatar_url:
-        try:
-            info = download_remote_file(payload.avatar_url, is_avatar=True)
-            downloaded_avatar = info.file_path
-            saved_files.append(downloaded_avatar)
-        except Exception as exc:
-            logger.warning("Import avatar download failed (%s): %s", payload.avatar_url, exc)
+    reusable_avatar, existing_avatar_path, existing_avatar_hash = _prepare_avatar_plan(
+        db, payload.twitter_id, payload.avatar_url
+    )
+    need_avatar_download = bool(payload.avatar_url and not reusable_avatar)
 
+    saved_files: list[str] = []
+    final_avatar_path: str | None = reusable_avatar
     media_records: list[dict] = []
-    try:
-        for item in payload.media:
-            info = download_remote_file(
-                item.url,
-                is_avatar=False,
-                fallback_thumbnail_url=item.thumbnail_url,
+
+    if need_avatar_download or payload.media:
+        worker_count = min(
+            MEDIA_DOWNLOAD_CONCURRENCY,
+            (1 if need_avatar_download else 0) + len(payload.media),
+        )
+        media_results: list[dict | None] = [None] * len(payload.media)
+        download_error: Exception | None = None
+
+        with ThreadPoolExecutor(max_workers=max(1, worker_count)) as pool:
+            avatar_future = (
+                pool.submit(download_remote_file, payload.avatar_url, is_avatar=True)
+                if need_avatar_download and payload.avatar_url
+                else None
             )
-            saved_files.append(info.file_path)
-            if info.thumbnail_path:
-                saved_files.append(info.thumbnail_path)
-            media_records.append(
-                {
-                    "filename": info.filename,
-                    "file_path": info.file_path,
-                    "thumbnail_path": info.thumbnail_path,
-                    "media_type": info.media_type,
-                    "width": info.width,
-                    "height": info.height,
-                    "size": info.size,
-                    "spoiler": item.spoiler,
-                }
-            )
-    except Exception as exc:
-        for path in saved_files:
-            delete_storage_file(path)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Media download failed: {exc}",
-        ) from exc
+            media_futures = [
+                (
+                    idx,
+                    item,
+                    pool.submit(
+                        download_remote_file,
+                        item.url,
+                        is_avatar=False,
+                        fallback_thumbnail_url=item.thumbnail_url,
+                    ),
+                )
+                for idx, item in enumerate(payload.media)
+            ]
+
+            if avatar_future is not None:
+                try:
+                    av_info = avatar_future.result()
+                    final_avatar_path, kept_new = _dedupe_downloaded_avatar(
+                        av_info.file_path, existing_avatar_path, existing_avatar_hash
+                    )
+                    if kept_new:
+                        saved_files.append(final_avatar_path)
+                except Exception as exc:
+                    logger.warning("Import avatar download failed (%s): %s", payload.avatar_url, exc)
+
+            for idx, item, fut in media_futures:
+                try:
+                    info = fut.result()
+                    saved_files.append(info.file_path)
+                    if info.thumbnail_path:
+                        saved_files.append(info.thumbnail_path)
+                    media_results[idx] = {
+                        "filename": info.filename,
+                        "file_path": info.file_path,
+                        "thumbnail_path": info.thumbnail_path,
+                        "media_type": info.media_type,
+                        "width": info.width,
+                        "height": info.height,
+                        "size": info.size,
+                        "spoiler": item.spoiler,
+                    }
+                except Exception as exc:
+                    if download_error is None:
+                        download_error = exc
+
+        if download_error is not None:
+            for path in saved_files:
+                delete_storage_file(path)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Media download failed: {download_error}",
+            ) from download_error
+
+        media_records = [rec for rec in media_results if rec is not None]
 
     try:
         archive = crud.create_archive_with_user(
@@ -365,7 +477,8 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             display_name=payload.display_name,
             content=payload.content,
             tweet_created_at=payload.tweet_created_at,
-            avatar_path=downloaded_avatar,
+            avatar_path=final_avatar_path,
+            avatar_source_url=payload.avatar_url if final_avatar_path else None,
             tag_names=payload.tags,
             comment_texts=payload.comments,
             media_records=media_records,
@@ -566,6 +679,7 @@ def remove_comment(comment_id: int, db: Session = Depends(get_db)):
 @app.get("/api/search", response_model=list[ArchiveResponse])
 def search(
     author: str | None = None,
+    user_id: int | None = None,
     keyword: str | None = None,
     tag: str | None = None,
     comment: str | None = None,
@@ -580,6 +694,7 @@ def search(
     return crud.search_archives(
         db,
         author=author,
+        user_id=user_id,
         keyword=keyword,
         tag=tag,
         comment=comment,
@@ -595,6 +710,7 @@ def search(
 @app.get("/api/timeline", response_model=list[ArchiveResponse])
 def timeline(
     author: str | None = None,
+    user_id: int | None = None,
     tag: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -603,6 +719,7 @@ def timeline(
     return crud.get_timeline(
         db,
         author=author,
+        user_id=user_id,
         tag=tag,
         limit=limit,
         offset=offset,

@@ -5,11 +5,10 @@ import json
 import logging
 import math
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
 
-from .config import MAX_MEDIA_PER_ARCHIVE, REMOTE_FETCH_TIMEOUT, TWEETVAULT_PROXY
+from .config import MAX_MEDIA_PER_ARCHIVE, REMOTE_FETCH_TIMEOUT
+from .http_client import RemoteHTTPError, UnsafeURLError, fetch_url_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -72,20 +71,6 @@ class ParsedTweetData:
     parser_source: str = "fxtwitter"
 
 
-def build_url_opener() -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = []
-    if TWEETVAULT_PROXY:
-        handlers.append(
-            urllib.request.ProxyHandler(
-                {
-                    "http": TWEETVAULT_PROXY,
-                    "https": TWEETVAULT_PROXY,
-                }
-            )
-        )
-    return urllib.request.build_opener(*handlers)
-
-
 def parse_tweet_url(raw_url: str) -> tuple[str, str, str]:
     """Validate an X/Twitter URL and return (canonical_url, username_hint, tweet_id)."""
     cleaned = (raw_url or "").strip()
@@ -140,29 +125,28 @@ def _parse_datetime_flexible(value: object) -> datetime | None:
 
 
 def _fetch_json(url: str) -> dict:
-    opener = build_url_opener()
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "TweetVault/0.2 (+https://github.com/tweet-vault)",
-            "Accept": "application/json",
-        },
-    )
     try:
-        with opener.open(req, timeout=REMOTE_FETCH_TIMEOUT) as resp:
-            raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise TweetParserError("Upstream API returned non-object JSON")
-            return data
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        res = fetch_url_bytes(
+            url,
+            headers={"Accept": "application/json"},
+            timeout=REMOTE_FETCH_TIMEOUT,
+            max_bytes=5 * 1024 * 1024,
+            require_https=True,
+        )
+        data = json.loads(res.body.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise TweetParserError("Upstream API returned non-object JSON")
+        return data
+    except RemoteHTTPError as exc:
+        if exc.status == 404:
             raise TweetNotFoundError("Tweet not found, deleted, or from a protected account") from exc
-        raise TweetParserError(f"Upstream returned HTTP {exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise TweetParserError(f"Network error contacting upstream API: {exc.reason}") from exc
+        raise TweetParserError(f"Upstream returned HTTP {exc.status}") from exc
+    except UnsafeURLError as exc:
+        raise TweetParserError(f"Blocked unsafe upstream URL: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise TweetParserError("Upstream API returned invalid JSON") from exc
+    except Exception as exc:
+        raise TweetParserError(f"Network error contacting upstream API: {exc}") from exc
 
 
 def _pick_best_mp4_variant(variants: object, fallback_url: str | None = None) -> str | None:

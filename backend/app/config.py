@@ -19,6 +19,14 @@ ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
 
 REMOTE_FETCH_TIMEOUT = int(os.getenv("REMOTE_FETCH_TIMEOUT", "20"))
+PREFER_IPV4 = os.getenv("TWEETVAULT_PREFER_IPV4", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+)
+MEDIA_DOWNLOAD_CONCURRENCY = max(
+    1, min(8, int(os.getenv("TWEETVAULT_MEDIA_CONCURRENCY", "4")))
+)
 TWEETVAULT_PROXY = (
     os.getenv("TWEETVAULT_PROXY")
     or os.getenv("HTTPS_PROXY")

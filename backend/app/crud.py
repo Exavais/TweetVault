@@ -5,8 +5,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from .migrations import extract_tweet_id
-from .models import Archive, ArchiveTag, Comment, Media, Tag, User, utcnow
-from .storage import delete_storage_file
+from .models import Archive, ArchiveTag, Comment, Media, Tag, User, UserProfileHistory, utcnow
+from .storage import delete_storage_file, storage_file_exists
 
 
 class DuplicateArchiveError(Exception):
@@ -41,8 +41,79 @@ def get_user(db: Session, user_id: int) -> User | None:
     return db.query(User).filter(User.id == user_id).first()
 
 
+def get_user_by_twitter_id(db: Session, twitter_id: str) -> User | None:
+    return db.query(User).filter(User.twitter_id == twitter_id).first()
+
+
 def list_users(db: Session) -> list[User]:
     return db.query(User).order_by(User.id.asc()).all()
+
+
+def get_user_profile_history(db: Session, user_id: int) -> list[UserProfileHistory]:
+    return (
+        db.query(UserProfileHistory)
+        .filter(UserProfileHistory.user_id == user_id)
+        .order_by(UserProfileHistory.recorded_at.desc(), UserProfileHistory.id.desc())
+        .all()
+    )
+
+
+def find_reusable_avatar_path(
+    db: Session,
+    user: User,
+    avatar_source_url: str | None,
+) -> str | None:
+    """Return an existing local avatar_path if this user already downloaded avatar_source_url."""
+    if not avatar_source_url:
+        return None
+    if user.avatar_source_url == avatar_source_url and storage_file_exists(user.avatar_path):
+        return user.avatar_path
+
+    match = (
+        db.query(UserProfileHistory)
+        .filter(
+            UserProfileHistory.user_id == user.id,
+            UserProfileHistory.avatar_source_url == avatar_source_url,
+            UserProfileHistory.avatar_path.isnot(None),
+        )
+        .order_by(UserProfileHistory.id.desc())
+        .first()
+    )
+    if match and storage_file_exists(match.avatar_path):
+        return match.avatar_path
+    return None
+
+
+def record_user_profile_snapshot_in_tx(db: Session, user: User) -> UserProfileHistory | None:
+    """Append a profile history snapshot if user's username, display_name, or avatar_path changed."""
+    latest = (
+        db.query(UserProfileHistory)
+        .filter(UserProfileHistory.user_id == user.id)
+        .order_by(UserProfileHistory.id.desc())
+        .first()
+    )
+    if (
+        latest is not None
+        and latest.username == user.username
+        and latest.display_name == user.display_name
+        and latest.avatar_path == user.avatar_path
+    ):
+        if user.avatar_source_url and not latest.avatar_source_url:
+            latest.avatar_source_url = user.avatar_source_url
+            db.flush()
+        return None
+
+    snap = UserProfileHistory(
+        user_id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        avatar_path=user.avatar_path,
+        avatar_source_url=user.avatar_source_url,
+        recorded_at=utcnow(),
+    )
+    db.add(snap)
+    db.flush()
+    return snap
 
 
 def create_user(
@@ -63,6 +134,8 @@ def create_user(
     )
     db.add(user)
     try:
+        db.flush()
+        record_user_profile_snapshot_in_tx(db, user)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -81,10 +154,12 @@ def update_user(
     user = get_user(db, user_id)
     if user is None:
         return None
+    record_user_profile_snapshot_in_tx(db, user)
     if username is not None:
         user.username = username
     if display_name is not None:
         user.display_name = display_name
+    record_user_profile_snapshot_in_tx(db, user)
     db.commit()
     db.refresh(user)
     return user
@@ -96,6 +171,7 @@ def get_or_create_user(
     username: str,
     display_name: str | None = None,
     avatar_path: str | None = None,
+    avatar_source_url: str | None = None,
 ) -> User:
     """Find or create a User by twitter_id within the current transaction (no commit)."""
     user = db.query(User).filter(User.twitter_id == twitter_id).first()
@@ -107,21 +183,28 @@ def get_or_create_user(
                     username=username,
                     display_name=display_name,
                     avatar_path=avatar_path,
+                    avatar_source_url=avatar_source_url,
                 )
                 db.add(user)
                 db.flush()
+                record_user_profile_snapshot_in_tx(db, user)
             return user
         except IntegrityError:
             user = db.query(User).filter(User.twitter_id == twitter_id).first()
             if user is None:
                 raise
 
+    # Ensure previous profile state is captured before updating
+    record_user_profile_snapshot_in_tx(db, user)
     user.username = username
     if display_name is not None:
         user.display_name = display_name
     if avatar_path is not None:
         user.avatar_path = avatar_path
+    if avatar_source_url is not None:
+        user.avatar_source_url = avatar_source_url
     db.flush()
+    record_user_profile_snapshot_in_tx(db, user)
     return user
 
 
@@ -153,6 +236,7 @@ def create_archive_with_user(
     content: str,
     tweet_created_at: datetime | None,
     avatar_path: str | None = None,
+    avatar_source_url: str | None = None,
     tag_names: list[str] | None = None,
     comment_texts: list[str] | None = None,
     media_records: list[dict] | None = None,
@@ -169,6 +253,7 @@ def create_archive_with_user(
             username=username,
             display_name=display_name,
             avatar_path=avatar_path,
+            avatar_source_url=avatar_source_url,
         )
         db_archive = Archive(
             url=url,
@@ -414,6 +499,7 @@ def search_archives(
     db: Session,
     *,
     author: str | None = None,
+    user_id: int | None = None,
     keyword: str | None = None,
     tag: str | None = None,
     comment: str | None = None,
@@ -426,10 +512,24 @@ def search_archives(
 ) -> list[Archive]:
     query = db.query(Archive).options(*_archive_loader_options())
 
+    if user_id is not None:
+        query = query.filter(Archive.user_id == user_id)
+
     if author and author.strip():
         needle = f"%{author.strip().lstrip('@')}%"
-        query = query.join(Archive.user).filter(
-            or_(User.username.ilike(needle), User.display_name.ilike(needle))
+        query = query.filter(
+            Archive.user.has(
+                or_(
+                    User.username.ilike(needle),
+                    User.display_name.ilike(needle),
+                    User.profile_history.any(
+                        or_(
+                            UserProfileHistory.username.ilike(needle),
+                            UserProfileHistory.display_name.ilike(needle),
+                        )
+                    ),
+                )
+            )
         )
 
     if keyword and keyword.strip():
@@ -485,15 +585,28 @@ def get_timeline(
     db: Session,
     *,
     author: str | None = None,
+    user_id: int | None = None,
     tag: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> list[Archive]:
     query = db.query(Archive).options(*_archive_loader_options())
 
+    if user_id is not None:
+        query = query.filter(Archive.user_id == user_id)
+
     if author and author.strip():
         clean_author = author.strip().lstrip("@")
-        query = query.filter(Archive.user.has(User.username.ilike(clean_author)))
+        query = query.filter(
+            Archive.user.has(
+                or_(
+                    User.username.ilike(clean_author),
+                    User.profile_history.any(
+                        UserProfileHistory.username.ilike(clean_author)
+                    ),
+                )
+            )
+        )
 
     if tag and tag.strip():
         clean_tag = tag.strip().lstrip("#")
