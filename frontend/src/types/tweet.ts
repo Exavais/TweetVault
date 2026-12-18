@@ -6,6 +6,15 @@ export interface User {
   avatar_path: string | null;
 }
 
+export interface UserProfileHistoryItem {
+  id: number;
+  user_id: number;
+  username: string;
+  display_name: string | null;
+  avatar_path: string | null;
+  recorded_at: string;
+}
+
 export interface Media {
   id: number;
   filename: string;

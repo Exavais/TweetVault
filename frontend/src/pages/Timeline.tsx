@@ -8,10 +8,13 @@ import type { Archive } from "../types/tweet";
 export default function Timeline() {
   const [searchParams, setSearchParams] = useSearchParams();
   const authorFilter = searchParams.get("author") || "";
+  const userIdRaw = searchParams.get("user_id") || "";
+  const userIdFilter =
+    userIdRaw && /^\d+$/.test(userIdRaw) ? Number(userIdRaw) : undefined;
   const tagFilter = searchParams.get("tag") || "";
 
   const [reloadTick, setReloadTick] = useState(0);
-  const requestKey = `${authorFilter}|${tagFilter}|${reloadTick}`;
+  const requestKey = `${authorFilter}|${userIdFilter ?? ""}|${tagFilter}|${reloadTick}`;
 
   const [state, setState] = useState<{
     key: string;
@@ -26,7 +29,8 @@ export default function Timeline() {
   useEffect(() => {
     let active = true;
     getTimeline({
-      author: authorFilter || undefined,
+      user_id: userIdFilter,
+      author: userIdFilter ? undefined : authorFilter || undefined,
       tag: tagFilter || undefined,
     })
       .then((data) => {
@@ -45,14 +49,15 @@ export default function Timeline() {
     return () => {
       active = false;
     };
-  }, [authorFilter, tagFilter, requestKey]);
+  }, [authorFilter, userIdFilter, tagFilter, requestKey]);
 
   const loading = state.key !== requestKey;
   const { tweets, error } = state;
+  const hasFilter = Boolean(authorFilter || userIdFilter || tagFilter);
 
   return (
     <div>
-      {(authorFilter || tagFilter) && (
+      {hasFilter && (
         <div
           className="card"
           style={{
@@ -69,8 +74,12 @@ export default function Timeline() {
             <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
               Filtered by:
             </span>
-            {authorFilter && (
-              <span className="tag-chip">@{authorFilter}</span>
+            {(authorFilter || userIdFilter) && (
+              <span className="tag-chip">
+                {authorFilter
+                  ? `@${authorFilter}`
+                  : `Author #${userIdFilter}`}
+              </span>
             )}
             {tagFilter && <span className="tag-chip">#{tagFilter}</span>}
           </div>
@@ -113,11 +122,11 @@ export default function Timeline() {
             No archived tweets found
           </div>
           <div style={{ marginBottom: 16, fontSize: 14 }}>
-            {authorFilter || tagFilter
+            {hasFilter
               ? "Try clearing your active filter."
               : "Start archiving tweets to browse them here."}
           </div>
-          {authorFilter || tagFilter ? (
+          {hasFilter ? (
             <button
               type="button"
               className="btn btn-primary"

@@ -157,7 +157,7 @@ export default function Search() {
 
             <div>
               <label className="field-label" htmlFor="search-author">
-                Author (username or display name)
+                Author (current or past @username / display name)
               </label>
               <input
                 id="search-author"

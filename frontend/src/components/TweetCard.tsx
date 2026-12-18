@@ -40,7 +40,11 @@ export default function TweetCard({ tweet }: TweetCardProps) {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  navigate(`/?author=${encodeURIComponent(tweet.user.username)}`);
+                  navigate(
+                    `/?user_id=${tweet.user.id}&author=${encodeURIComponent(
+                      tweet.user.username
+                    )}`
+                  );
                 }}
                 style={{
                   border: "none",

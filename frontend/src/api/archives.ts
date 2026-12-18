@@ -9,10 +9,12 @@ import type {
   Tag,
   TweetPreviewResponse,
   User,
+  UserProfileHistoryItem,
 } from "../types/tweet";
 
 export async function getTimeline(params?: {
   author?: string;
+  user_id?: number;
   tag?: string;
   limit?: number;
   offset?: number;
@@ -140,6 +142,15 @@ export async function searchArchives(filters: SearchFilters): Promise<Archive[]>
 
 export async function listUsers(): Promise<User[]> {
   const res = await client.get<User[]>("/users");
+  return res.data;
+}
+
+export async function getUserProfileHistory(
+  userId: number
+): Promise<UserProfileHistoryItem[]> {
+  const res = await client.get<UserProfileHistoryItem[]>(
+    `/users/${userId}/history`
+  );
   return res.data;
 }
 

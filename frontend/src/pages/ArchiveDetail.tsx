@@ -10,6 +10,7 @@ import {
   getArchive,
   getArchiveTags,
   getComments,
+  getUserProfileHistory,
   removeTag,
   updateComment,
   updateMediaSpoiler,
@@ -18,7 +19,7 @@ import {
 import { extractErrorMessage } from "../api/client";
 import Avatar from "../components/Avatar";
 import MediaGrid from "../components/MediaGrid";
-import type { Archive, CommentItem, Tag } from "../types/tweet";
+import type { Archive, CommentItem, Tag, UserProfileHistoryItem } from "../types/tweet";
 import { formatDateTimeFull } from "../utils/date";
 import { formatBytes, isVideoMedia, MAX_MEDIA_PER_ARCHIVE } from "../utils/media";
 
@@ -53,6 +54,9 @@ export default function ArchiveDetail() {
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
+  const [userHistory, setUserHistory] = useState<UserProfileHistoryItem[]>([]);
+  const [showHistoryPanel, setShowHistoryPanel] = useState(false);
+
   const archiveLoading = isValidId && loadedKey !== requestKey;
 
   useEffect(() => {
@@ -66,6 +70,13 @@ export default function ArchiveDetail() {
         setArchiveError(null);
         setNotFound(false);
         setLoadedKey(requestKey);
+        getUserProfileHistory(data.user.id)
+          .then((hist) => {
+            if (active) setUserHistory(hist);
+          })
+          .catch(() => {
+            if (active) setUserHistory([]);
+          });
       })
       .catch((err) => {
         if (!active) return;
@@ -349,7 +360,18 @@ export default function ArchiveDetail() {
           ← Back to Timeline
         </Link>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {userHistory.length > 1 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowHistoryPanel((v) => !v)}
+            >
+              {showHistoryPanel
+                ? "Hide Author History"
+                : `Author History (${userHistory.length})`}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -378,7 +400,9 @@ export default function ArchiveDetail() {
               </h2>
               <div className="tweet-username">
                 <Link
-                  to={`/?author=${encodeURIComponent(archive.user.username)}`}
+                  to={`/?user_id=${archive.user.id}&author=${encodeURIComponent(
+                    archive.user.username
+                  )}`}
                   style={{ color: "inherit" }}
                 >
                   @{archive.user.username}
@@ -425,6 +449,85 @@ export default function ArchiveDetail() {
           )}
         </div>
       </article>
+
+      {/* Author Identity History Panel */}
+      {showHistoryPanel && userHistory.length > 0 && (
+        <section className="card section-card">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              marginBottom: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <h3 className="section-title" style={{ margin: 0 }}>
+              Author Profile History ({userHistory.length})
+            </h3>
+            <Link
+              to={`/?user_id=${archive.user.id}&author=${encodeURIComponent(
+                archive.user.username
+              )}`}
+              className="btn btn-sm"
+              style={{ textDecoration: "none" }}
+            >
+              All posts by this author →
+            </Link>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {userHistory.map((snap, idx) => (
+              <div
+                key={snap.id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--border)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <Avatar
+                    user={{
+                      id: archive.user.id,
+                      twitter_id: archive.user.twitter_id,
+                      username: snap.username,
+                      display_name: snap.display_name,
+                      avatar_path: snap.avatar_path,
+                    }}
+                    size={38}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>
+                      {snap.display_name || snap.username}
+                      {idx === 0 && (
+                        <span
+                          className="preview-badge"
+                          style={{ marginLeft: 8 }}
+                        >
+                          Current
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                      @{snap.username}
+                    </div>
+                  </div>
+                </div>
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {formatDateTimeFull(snap.recorded_at)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Media Management Panel */}
       {showMediaPanel && (
