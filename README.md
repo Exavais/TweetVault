@@ -35,6 +35,18 @@ Pass `--build` (`./scripts/start.sh --build`) after frontend edits to rebuild `f
 # Creates backups/tweetvault-backup-YYYYMMDD-HHMMSS.tar.gz
 ```
 
+### Windows Native Usage (Custom Data Drive, e.g. `D:\TweetVaultData`)
+
+You can develop in WSL and run daily directly on Windows with all data stored on another drive:
+
+1. Copy `tweetvault.env.bat.example` to `tweetvault.env.bat` in the project root and set:
+   ```bat
+   set "TWEETVAULT_DATA_DIR=D:\TweetVaultData"
+   ```
+2. Double-click `scripts\start.bat` (or `scripts\start-silent.vbs` to run without a console window).
+   - Automatically creates an isolated Windows virtualenv (`backend\.venv-win`, leaving WSL's `backend\.venv` untouched), installs dependencies on first run, stores `tweetvault.db` + `storage/` under `D:\TweetVaultData`, and opens `http://127.0.0.1:8000`.
+3. Run `scripts\backup.bat` anytime to create a crash-consistent `.tar.gz` backup under `D:\TweetVaultData\backups\`.
+
 ### Browser extension (Chrome / Edge)
 
 See [extension/README.md](extension/README.md) to load the unpacked Manifest V3 extension for one-click clipping directly on `x.com`.

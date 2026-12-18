@@ -5,12 +5,15 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 SERVE_FRONTEND = os.getenv("SERVE_FRONTEND", "0").strip().lower() in ("1", "true", "yes")
-STORAGE_DIR = BACKEND_DIR / "storage"
+
+_raw_data_dir = os.getenv("TWEETVAULT_DATA_DIR", "").strip()
+DATA_DIR = Path(_raw_data_dir).expanduser().resolve() if _raw_data_dir else BACKEND_DIR
+STORAGE_DIR = DATA_DIR / "storage"
 MEDIA_DIR = STORAGE_DIR / "media"
 AVATAR_DIR = STORAGE_DIR / "avatars"
 THUMBNAIL_DIR = STORAGE_DIR / "thumbnails"
 
-DEFAULT_DB_PATH = BACKEND_DIR / "tweetvault.db"
+DEFAULT_DB_PATH = DATA_DIR / "tweetvault.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH.as_posix()}")
 
 MAX_MEDIA_PER_ARCHIVE = int(os.getenv("MAX_MEDIA_PER_ARCHIVE", "20"))

@@ -159,7 +159,7 @@ class TweetVaultAPITestCase(unittest.TestCase):
 
         # Redirect storage paths into temp_dir so tests never touch real storage
         cls._orig_paths = (
-            config_mod.BACKEND_DIR,
+            config_mod.DATA_DIR,
             config_mod.STORAGE_DIR,
             config_mod.MEDIA_DIR,
             config_mod.AVATAR_DIR,
@@ -167,7 +167,7 @@ class TweetVaultAPITestCase(unittest.TestCase):
         )
         cls.test_storage = cls.temp_dir / "storage"
         for mod in (config_mod, storage_mod):
-            mod.BACKEND_DIR = cls.temp_dir
+            mod.DATA_DIR = cls.temp_dir
             mod.STORAGE_DIR = cls.test_storage
             mod.MEDIA_DIR = cls.test_storage / "media"
             mod.AVATAR_DIR = cls.test_storage / "avatars"

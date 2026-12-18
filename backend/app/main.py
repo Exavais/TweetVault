@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from . import crud, storage as storage_mod
 from .config import (
     CORS_ORIGINS,
+    DATA_DIR,
     EXTENSION_CORS_REGEX,
     FRONTEND_DIST_DIR,
     MAX_MEDIA_PER_ARCHIVE,
@@ -122,7 +123,7 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "data_dir": str(DATA_DIR)}
 
 
 # ---- Users ----
@@ -944,7 +945,7 @@ def export_json(db: Session = Depends(get_db)):
 
 def _scan_storage_audit(db: Session) -> StorageAuditResponse:
     referenced = crud.collect_referenced_storage_paths(db)
-    backend_root = storage_mod.BACKEND_DIR.resolve()
+    data_root = storage_mod.DATA_DIR.resolve()
     disk_files: dict[str, int] = {}
 
     for folder in (storage_mod.MEDIA_DIR, storage_mod.AVATAR_DIR, storage_mod.THUMBNAIL_DIR):
@@ -952,7 +953,7 @@ def _scan_storage_audit(db: Session) -> StorageAuditResponse:
             continue
         for p in folder.rglob("*"):
             if p.is_file():
-                rel = p.resolve().relative_to(backend_root).as_posix()
+                rel = p.resolve().relative_to(data_root).as_posix()
                 disk_files[rel] = p.stat().st_size
 
     orphans = [

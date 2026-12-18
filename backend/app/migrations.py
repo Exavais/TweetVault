@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
-from .config import BACKEND_DIR
+from .config import DATA_DIR
 from .storage import file_sha256, get_image_dimensions
 
 logger = logging.getLogger(__name__)
@@ -184,7 +184,7 @@ def run_startup_migrations(engine: Engine) -> None:
                 )
             ).fetchall()
             for media_id, rel_path in img_rows:
-                full_path = BACKEND_DIR / rel_path
+                full_path = DATA_DIR / rel_path
                 if full_path.exists():
                     w, h = get_image_dimensions(full_path)
                     if w and h:
@@ -197,7 +197,7 @@ def run_startup_migrations(engine: Engine) -> None:
                 text("SELECT id, file_path FROM media WHERE sha256 IS NULL")
             ).fetchall()
             for media_id, rel_path in hash_rows:
-                full_path = BACKEND_DIR / rel_path
+                full_path = DATA_DIR / rel_path
                 if full_path.exists():
                     digest = file_sha256(full_path)
                     if digest:

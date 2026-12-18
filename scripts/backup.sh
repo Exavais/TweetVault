@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
-DB_PATH="$BACKEND_DIR/tweetvault.db"
-STORAGE_DIR="$BACKEND_DIR/storage"
+DATA_DIR="${TWEETVAULT_DATA_DIR:-$BACKEND_DIR}"
+DB_PATH="$DATA_DIR/tweetvault.db"
+STORAGE_DIR="$DATA_DIR/storage"
 OUT_DIR="${1:-$ROOT_DIR/backups}"
 
 mkdir -p "$OUT_DIR"

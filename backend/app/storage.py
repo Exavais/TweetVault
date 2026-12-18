@@ -20,7 +20,7 @@ from .config import (
     ALLOWED_PREVIEW_PROXY_HOSTS,
     ALLOWED_VIDEO_EXTENSIONS,
     AVATAR_DIR,
-    BACKEND_DIR,
+    DATA_DIR,
     MAX_AVATAR_SIZE,
     MAX_IMAGE_SIZE,
     MAX_VIDEO_SIZE,
@@ -248,7 +248,7 @@ def generate_video_thumbnail(video_path: Path) -> tuple[str | None, int | None, 
             )
             if result.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
                 w, h = get_image_dimensions(thumb_path)
-                rel = thumb_path.relative_to(BACKEND_DIR).as_posix()
+                rel = thumb_path.relative_to(DATA_DIR).as_posix()
                 return rel, w, h
         except Exception:
             logger.warning("FFmpeg thumbnail extraction failed for %s", video_path.name, exc_info=True)
@@ -309,7 +309,7 @@ def save_media_upload(file: UploadFile) -> SavedMediaInfo:
     dest_path = MEDIA_DIR / stored_name
 
     size = _write_stream_checked(file.file.read, dest_path, max_size, initial_chunk=header)
-    rel_path = dest_path.relative_to(BACKEND_DIR).as_posix()
+    rel_path = dest_path.relative_to(DATA_DIR).as_posix()
 
     width: int | None = None
     height: int | None = None
@@ -346,7 +346,7 @@ def save_avatar_upload(file: UploadFile, user_id: int) -> str:
     stored_name = f"user_{user_id}_{uuid.uuid4().hex[:8]}{ext}"
     dest_path = AVATAR_DIR / stored_name
     _write_stream_checked(file.file.read, dest_path, MAX_AVATAR_SIZE, initial_chunk=header)
-    return dest_path.relative_to(BACKEND_DIR).as_posix()
+    return dest_path.relative_to(DATA_DIR).as_posix()
 
 
 PREVIEW_CACHE_MAX_ITEMS = 64
@@ -373,7 +373,7 @@ def storage_file_exists(rel_path: str | None) -> bool:
     if not rel_path:
         return False
     try:
-        target = (BACKEND_DIR / rel_path).resolve()
+        target = (DATA_DIR / rel_path).resolve()
         storage_root = STORAGE_DIR.resolve()
         return storage_root in target.parents and target.is_file()
     except Exception:
@@ -384,7 +384,7 @@ def storage_file_sha256(rel_path: str | None) -> str | None:
     if not storage_file_exists(rel_path):
         return None
     assert rel_path is not None
-    return file_sha256((BACKEND_DIR / rel_path).resolve())
+    return file_sha256((DATA_DIR / rel_path).resolve())
 
 
 def _to_preview_thumbnail_url(raw_url: str) -> str:
@@ -415,7 +415,7 @@ def _download_thumbnail_fallback(url: str, video_stem: str) -> tuple[str | None,
             dest_path = THUMBNAIL_DIR / f"{video_stem}{ext}"
             _write_stream_checked(read_chunk, dest_path, MAX_IMAGE_SIZE, initial_chunk=header)
         w, h = get_image_dimensions(dest_path)
-        return dest_path.relative_to(BACKEND_DIR).as_posix(), w, h
+        return dest_path.relative_to(DATA_DIR).as_posix(), w, h
     except Exception:
         logger.warning("Fallback thumbnail download failed for %s", url, exc_info=True)
         return None, None, None
@@ -518,7 +518,7 @@ def download_remote_file(
     except UnsafeURLError as exc:
         raise StorageValidationError(str(exc)) from exc
 
-    rel_path = dest_path.relative_to(BACKEND_DIR).as_posix()
+    rel_path = dest_path.relative_to(DATA_DIR).as_posix()
     width: int | None = None
     height: int | None = None
     thumbnail_path: str | None = None
@@ -550,7 +550,7 @@ def delete_storage_file(rel_path: str | None) -> None:
     if not rel_path:
         return
     try:
-        target = (BACKEND_DIR / rel_path).resolve()
+        target = (DATA_DIR / rel_path).resolve()
         storage_root = STORAGE_DIR.resolve()
         if storage_root in target.parents and target.is_file():
             target.unlink(missing_ok=True)

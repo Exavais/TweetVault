@@ -4,12 +4,16 @@ __pycache__/
 
 # Virtual environment
 .venv/
+.venv-win/
 
 # Environment
 .env
+tweetvault.env.bat
 
 *.db
 *.db.bak
+*.db-wal
+*.db-shm
 
 # Media
 storage/media/
