@@ -94,12 +94,26 @@
       userResult?.privacy?.protected ?? userLegacy.protected ?? false
     );
 
-    const noteText = node.note_tweet?.note_tweet_results?.result?.text;
+    const noteResult = node.note_tweet?.note_tweet_results?.result;
+    const noteText = noteResult?.text;
     let content = decodeHtmlEntities(
       typeof noteText === "string" && noteText.trim()
         ? noteText
         : legacy.full_text || ""
     );
+
+    // Expand t.co short links into their real destination URLs
+    const urlEntities = [
+      ...(Array.isArray(legacy.entities?.urls) ? legacy.entities.urls : []),
+      ...(Array.isArray(noteResult?.entity_set?.urls)
+        ? noteResult.entity_set.urls
+        : []),
+    ];
+    for (const u of urlEntities) {
+      if (u && typeof u.url === "string" && typeof u.expanded_url === "string") {
+        content = content.split(u.url).join(u.expanded_url);
+      }
+    }
 
     const rawMedia =
       legacy.extended_entities?.media || legacy.entities?.media || [];

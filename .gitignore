@@ -25,5 +25,8 @@ node_modules/
 .idea/
 .vscode/
 
+# Backups
+backups/
+
 # Windows WSL Zone.Identifier metadata
 *:Zone.Identifier
