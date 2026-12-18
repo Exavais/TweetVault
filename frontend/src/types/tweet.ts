@@ -62,7 +62,33 @@ export interface ArchiveImportPayload extends ArchiveCreatePayload {
   media?: Array<{
     url: string;
     spoiler?: boolean;
+    thumbnail_url?: string | null;
   }>;
+}
+
+export interface PreviewMediaItem {
+  url: string;
+  thumbnail_url?: string | null;
+  media_type: "image" | "video" | string;
+  width?: number | null;
+  height?: number | null;
+  spoiler: boolean;
+}
+
+export interface TweetPreviewResponse {
+  url: string;
+  tweet_id: string;
+  already_archived: boolean;
+  existing_archive_id: number | null;
+  twitter_id: string;
+  username: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  content: string;
+  tweet_created_at: string | null;
+  possibly_sensitive: boolean;
+  media: PreviewMediaItem[];
+  parser_source: string;
 }
 
 export interface SearchFilters {

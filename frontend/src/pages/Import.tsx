@@ -7,11 +7,19 @@ import {
   createComment,
   importArchive,
   listUsers,
+  previewTweetUrl,
   uploadMedia,
   uploadUserAvatar,
 } from "../api/archives";
 import { extractErrorMessage } from "../api/client";
-import type { ArchiveImportPayload, User } from "../types/tweet";
+import type {
+  ArchiveImportPayload,
+  PreviewMediaItem,
+  TweetPreviewResponse,
+  User,
+} from "../types/tweet";
+import { formatDateTimeFull } from "../utils/date";
+import { getPreviewImageUrl, MAX_MEDIA_PER_ARCHIVE } from "../utils/media";
 
 const SAMPLE_JSON = JSON.stringify(
   {
@@ -28,10 +36,66 @@ const SAMPLE_JSON = JSON.stringify(
   2
 );
 
+interface SelectablePreviewMedia extends PreviewMediaItem {
+  selected: boolean;
+}
+
+function PreviewAvatar({
+  avatarUrl,
+  displayName,
+  username,
+}: {
+  avatarUrl: string | null;
+  displayName: string | null;
+  username: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const src = getPreviewImageUrl(avatarUrl);
+  const initial = (displayName || username || "?").trim().slice(0, 1).toUpperCase();
+
+  if (src && !failed) {
+    return (
+      <img
+        className="avatar-img"
+        src={src}
+        alt={`${displayName || username} avatar`}
+        width={48}
+        height={48}
+        style={{ width: 48, height: 48 }}
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <div
+      className="avatar-fallback"
+      style={{
+        width: 48,
+        height: 48,
+        fontSize: 20,
+        background: "#1d9bf0",
+      }}
+    >
+      {initial}
+    </div>
+  );
+}
+
 export default function ImportPage() {
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"manual" | "json">("manual");
+  const [mode, setMode] = useState<"url" | "manual" | "json">("url");
   const [users, setUsers] = useState<User[]>([]);
+
+  // URL import fields
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [parsing, setParsing] = useState(false);
+  const [preview, setPreview] = useState<TweetPreviewResponse | null>(null);
+  const [previewContent, setPreviewContent] = useState("");
+  const [previewMedia, setPreviewMedia] = useState<SelectablePreviewMedia[]>([]);
+  const [previewTags, setPreviewTags] = useState("");
+  const [previewNote, setPreviewNote] = useState("");
+  const [failedThumbUrls, setFailedThumbUrls] = useState<Record<string, boolean>>({});
 
   // Manual form fields
   const [url, setUrl] = useState("");
@@ -74,13 +138,119 @@ export default function ImportPage() {
     setDisplayName(found.display_name || "");
   }
 
+  async function handleParseUrl(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = sourceUrl.trim();
+    if (!trimmed || parsing) return;
+
+    setParsing(true);
+    setError(null);
+    setDuplicateArchiveId(null);
+    setFailedThumbUrls({});
+    try {
+      const data = await previewTweetUrl(trimmed);
+      setPreview(data);
+      setPreviewContent(data.content || "");
+      setPreviewMedia(
+        data.media.map((m) => ({
+          ...m,
+          selected: true,
+        }))
+      );
+      setPreviewTags("");
+      setPreviewNote("");
+    } catch (err) {
+      setPreview(null);
+      setPreviewMedia([]);
+      setError(extractErrorMessage(err, "Failed to parse tweet URL"));
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  async function handleConfirmUrlImport(e: React.FormEvent) {
+    e.preventDefault();
+    if (!preview || preview.already_archived || submitting) return;
+
+    setSubmitting(true);
+    setError(null);
+    setDuplicateArchiveId(null);
+
+    try {
+      const tagList = previewTags
+        .split(",")
+        .map((t) => t.trim().replace(/^#+/, ""))
+        .filter(Boolean);
+      const commentList = previewNote.trim() ? [previewNote.trim()] : [];
+      const selectedMedia = previewMedia
+        .filter((m) => m.selected)
+        .map((m) => ({
+          url: m.url,
+          spoiler: m.spoiler,
+          thumbnail_url: m.thumbnail_url ?? null,
+        }));
+
+      const created = await importArchive({
+        url: preview.url,
+        tweet_id: preview.tweet_id,
+        twitter_id: preview.twitter_id,
+        username: preview.username,
+        display_name: preview.display_name,
+        avatar_url: preview.avatar_url,
+        content: previewContent.trim(),
+        tweet_created_at: preview.tweet_created_at,
+        tags: tagList,
+        comments: commentList,
+        media: selectedMedia,
+      });
+
+      navigate(`/archives/${created.id}`);
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 409) {
+        const detail = err.response.data?.detail;
+        if (detail && typeof detail === "object" && "existing_archive_id" in detail) {
+          setDuplicateArchiveId(Number(detail.existing_archive_id));
+        }
+      }
+      setError(extractErrorMessage(err, "Failed to import tweet"));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function toggleMediaSelected(index: number) {
+    setPreviewMedia((prev) =>
+      prev.map((item, idx) =>
+        idx === index ? { ...item, selected: !item.selected } : item
+      )
+    );
+  }
+
+  function toggleMediaSpoiler(index: number) {
+    setPreviewMedia((prev) =>
+      prev.map((item, idx) =>
+        idx === index ? { ...item, spoiler: !item.spoiler } : item
+      )
+    );
+  }
+
+  function setAllMediaSelected(selected: boolean) {
+    setPreviewMedia((prev) => prev.map((item) => ({ ...item, selected })));
+  }
+
+  function setAllMediaSpoiler(spoiler: boolean) {
+    setPreviewMedia((prev) => prev.map((item) => ({ ...item, spoiler })));
+  }
+
   async function handleManualSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setDuplicateArchiveId(null);
 
-    if (mediaFiles.length > 4) {
-      setError("You can attach at most 4 media files per archive.");
+    if (mediaFiles.length > MAX_MEDIA_PER_ARCHIVE) {
+      setError(
+        `You can attach at most ${MAX_MEDIA_PER_ARCHIVE} media files per archive.`
+      );
       return;
     }
 
@@ -189,9 +359,23 @@ export default function ImportPage() {
     setSubmitting(false);
   }
 
+  const selectedMediaCount = previewMedia.filter((m) => m.selected).length;
+  const allMediaBlurred =
+    previewMedia.length > 0 && previewMedia.every((m) => m.spoiler);
+
   return (
     <div>
       <div className="tab-row">
+        <button
+          type="button"
+          className={`tab-btn${mode === "url" ? " active" : ""}`}
+          onClick={() => {
+            setMode("url");
+            setError(null);
+          }}
+        >
+          URL Import
+        </button>
         <button
           type="button"
           className={`tab-btn${mode === "manual" ? " active" : ""}`}
@@ -216,22 +400,370 @@ export default function ImportPage() {
 
       {error && (
         <div className="error-banner">
-          {error}
-          {duplicateArchiveId && (
-            <>
-              {" · "}
-              <Link
-                to={`/archives/${duplicateArchiveId}`}
-                style={{ fontWeight: 700, color: "inherit", textDecoration: "underline" }}
+          <div>
+            {error}
+            {duplicateArchiveId && (
+              <>
+                {" · "}
+                <Link
+                  to={`/archives/${duplicateArchiveId}`}
+                  style={{
+                    fontWeight: 700,
+                    color: "inherit",
+                    textDecoration: "underline",
+                  }}
+                >
+                  Open existing archive #{duplicateArchiveId}
+                </Link>
+              </>
+            )}
+          </div>
+          {mode === "url" && !duplicateArchiveId && (
+            <div style={{ marginTop: 8, display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setUrl(sourceUrl.trim());
+                  setMode("manual");
+                  setError(null);
+                }}
               >
-                Open existing archive #{duplicateArchiveId}
-              </Link>
-            </>
+                Fallback to Manual Archive
+              </button>
+            </div>
           )}
         </div>
       )}
 
-      {mode === "manual" ? (
+      {mode === "url" ? (
+        <div>
+          <section className="card">
+            <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>
+              Import from X / Twitter URL
+            </h2>
+            <p
+              style={{
+                fontSize: 13,
+                color: "var(--text-secondary)",
+                margin: "0 0 14px",
+              }}
+            >
+              Paste a public X post link to fetch author info, text, and media for
+              preview before saving locally.
+            </p>
+
+            <form
+              onSubmit={handleParseUrl}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+            >
+              <input
+                className="input"
+                style={{ flex: "1 1 280px" }}
+                type="text"
+                placeholder="https://x.com/username/status/1234567890"
+                value={sourceUrl}
+                onChange={(e) => setSourceUrl(e.target.value)}
+                required
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={parsing || !sourceUrl.trim()}
+              >
+                {parsing ? "Parsing..." : "Parse Tweet"}
+              </button>
+              {preview && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={parsing || submitting}
+                  onClick={() => {
+                    setPreview(null);
+                    setPreviewMedia([]);
+                    setSourceUrl("");
+                    setError(null);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+          </section>
+
+          {preview && (
+            <section className="card section-card">
+              {preview.already_archived && preview.existing_archive_id && (
+                <div
+                  className="warning-banner"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>
+                    This tweet is already saved in your vault (Archive #
+                    {preview.existing_archive_id}).
+                  </span>
+                  <Link
+                    to={`/archives/${preview.existing_archive_id}`}
+                    className="btn btn-sm btn-primary"
+                    style={{ textDecoration: "none" }}
+                  >
+                    Open Archive #{preview.existing_archive_id}
+                  </Link>
+                </div>
+              )}
+
+              {/* Preview Author Header */}
+              <div className="tweet-header">
+                <div className="tweet-author">
+                  <PreviewAvatar
+                    key={`${preview.tweet_id}:${preview.avatar_url ?? ""}`}
+                    avatarUrl={preview.avatar_url}
+                    displayName={preview.display_name}
+                    username={preview.username}
+                  />
+                  <div className="tweet-author-meta">
+                    <h3 className="tweet-display-name">
+                      {preview.display_name || preview.username}
+                    </h3>
+                    <div className="tweet-username">@{preview.username}</div>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "flex-end",
+                    gap: 6,
+                  }}
+                >
+                  <time className="tweet-time">
+                    {formatDateTimeFull(preview.tweet_created_at)}
+                  </time>
+                  <div className="preview-badges">
+                    <span className="preview-badge">
+                      Source: {preview.parser_source}
+                    </span>
+                    {preview.possibly_sensitive && (
+                      <span className="preview-badge sensitive">Sensitive</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleConfirmUrlImport} style={{ marginTop: 14 }}>
+                {/* Editable Content */}
+                <div style={{ marginBottom: 14 }}>
+                  <label className="field-label" htmlFor="preview-content">
+                    Tweet Content
+                  </label>
+                  <textarea
+                    id="preview-content"
+                    className="textarea"
+                    value={previewContent}
+                    onChange={(e) => setPreviewContent(e.target.value)}
+                    disabled={preview.already_archived}
+                  />
+                </div>
+
+                {/* Media Selection */}
+                {previewMedia.length > 0 && (
+                  <div style={{ marginBottom: 16 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        marginBottom: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span className="field-label" style={{ margin: 0 }}>
+                        Media Attachments ({selectedMediaCount} /{" "}
+                        {previewMedia.length} selected)
+                      </span>
+                      {!preview.already_archived && (
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setAllMediaSelected(
+                                selectedMediaCount < previewMedia.length
+                              )
+                            }
+                          >
+                            {selectedMediaCount < previewMedia.length
+                              ? "Select All"
+                              : "Deselect All"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setAllMediaSpoiler(!allMediaBlurred)}
+                          >
+                            {allMediaBlurred ? "Unblur All" : "Blur All"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="preview-media-grid">
+                      {previewMedia.map((item, idx) => {
+                        const rawThumb = item.thumbnail_url || item.url;
+                        const proxiedThumb = getPreviewImageUrl(rawThumb);
+                        const thumbFailed = Boolean(failedThumbUrls[rawThumb]);
+                        const isVideo = item.media_type
+                          .toLowerCase()
+                          .startsWith("video");
+
+                        return (
+                          <div
+                            key={`${item.url}-${idx}`}
+                            className={`preview-media-card${
+                              item.selected ? " selected" : " excluded"
+                            }`}
+                          >
+                            <div className="preview-media-thumb-wrap">
+                              {proxiedThumb && !thumbFailed ? (
+                                <img
+                                  className={`preview-media-thumb${
+                                    item.spoiler ? " blurred" : ""
+                                  }`}
+                                  src={proxiedThumb}
+                                  alt={`Attachment ${idx + 1}`}
+                                  onError={() =>
+                                    setFailedThumbUrls((prev) => ({
+                                      ...prev,
+                                      [rawThumb]: true,
+                                    }))
+                                  }
+                                />
+                              ) : (
+                                <div
+                                  style={{
+                                    color: "#cbd5e1",
+                                    fontSize: 13,
+                                    textAlign: "center",
+                                    padding: 12,
+                                  }}
+                                >
+                                  {isVideo ? "▶ Video attachment" : "Image preview"}
+                                </div>
+                              )}
+                              <div className="media-video-badge">
+                                <span>{isVideo ? "▶ Video" : "Image"}</span>
+                                {item.width && item.height && (
+                                  <span>
+                                    · {item.width}×{item.height}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="preview-media-controls">
+                              <label className="preview-media-check">
+                                <input
+                                  type="checkbox"
+                                  checked={item.selected}
+                                  disabled={preview.already_archived}
+                                  onChange={() => toggleMediaSelected(idx)}
+                                />
+                                <span>Save #{idx + 1}</span>
+                              </label>
+
+                              <label className="preview-media-check">
+                                <input
+                                  type="checkbox"
+                                  checked={item.spoiler}
+                                  disabled={
+                                    preview.already_archived || !item.selected
+                                  }
+                                  onChange={() => toggleMediaSpoiler(idx)}
+                                />
+                                <span>Spoiler</span>
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {!preview.already_archived && (
+                  <>
+                    <div className="form-grid" style={{ marginBottom: 14 }}>
+                      <div>
+                        <label className="field-label" htmlFor="preview-tags">
+                          Tags (comma-separated)
+                        </label>
+                        <input
+                          id="preview-tags"
+                          className="input"
+                          type="text"
+                          placeholder="AI, Design, Reading"
+                          value={previewTags}
+                          onChange={(e) => setPreviewTags(e.target.value)}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="field-label" htmlFor="preview-note">
+                          Initial Personal Note (optional)
+                        </label>
+                        <input
+                          id="preview-note"
+                          className="input"
+                          type="text"
+                          placeholder="Why you saved this tweet..."
+                          value={previewNote}
+                          onChange={(e) => setPreviewNote(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <a
+                        href={preview.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{ fontSize: 13, fontWeight: 600 }}
+                      >
+                        Open original tweet ↗
+                      </a>
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={submitting}
+                      >
+                        {submitting
+                          ? "Downloading media & saving..."
+                          : "Save to Vault"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+            </section>
+          )}
+        </div>
+      ) : mode === "manual" ? (
         <section className="card">
           <h2 style={{ margin: "0 0 14px", fontSize: 18 }}>
             Archive a Tweet
@@ -361,7 +893,7 @@ export default function ImportPage() {
 
               <div>
                 <label className="field-label" htmlFor="imp-media">
-                  Attach Media (up to 4 images/videos)
+                  Attach Media (up to {MAX_MEDIA_PER_ARCHIVE} images/videos)
                 </label>
                 <input
                   id="imp-media"
@@ -371,12 +903,14 @@ export default function ImportPage() {
                   multiple
                   onChange={(e) => {
                     const picked = Array.from(e.target.files ?? []);
-                    if (picked.length > 4) {
-                      setError("Only the first 4 selected media files were kept (4 max per archive).");
+                    if (picked.length > MAX_MEDIA_PER_ARCHIVE) {
+                      setError(
+                        `Only the first ${MAX_MEDIA_PER_ARCHIVE} selected media files were kept (${MAX_MEDIA_PER_ARCHIVE} max per archive).`
+                      );
                     } else {
                       setError(null);
                     }
-                    setMediaFiles(picked.slice(0, 4));
+                    setMediaFiles(picked.slice(0, MAX_MEDIA_PER_ARCHIVE));
                   }}
                 />
                 {mediaFiles.length > 0 && (
@@ -387,7 +921,7 @@ export default function ImportPage() {
                       color: "var(--text-secondary)",
                     }}
                   >
-                    Selected ({mediaFiles.length}/4):{" "}
+                    Selected ({mediaFiles.length}/{MAX_MEDIA_PER_ARCHIVE}):{" "}
                     {mediaFiles.map((f) => f.name).join(", ")}
                   </div>
                 )}
@@ -543,7 +1077,11 @@ export default function ImportPage() {
                   {res.archiveId && (
                     <Link
                       to={`/archives/${res.archiveId}`}
-                      style={{ fontWeight: 700, color: "inherit", textDecoration: "underline" }}
+                      style={{
+                        fontWeight: 700,
+                        color: "inherit",
+                        textDecoration: "underline",
+                      }}
                     >
                       View Archive #{res.archiveId}
                     </Link>

@@ -20,7 +20,7 @@ import Avatar from "../components/Avatar";
 import MediaGrid from "../components/MediaGrid";
 import type { Archive, CommentItem, Tag } from "../types/tweet";
 import { formatDateTimeFull } from "../utils/date";
-import { formatBytes, isVideoMedia } from "../utils/media";
+import { formatBytes, isVideoMedia, MAX_MEDIA_PER_ARCHIVE } from "../utils/media";
 
 export default function ArchiveDetail() {
   const { id } = useParams();
@@ -190,9 +190,9 @@ export default function ArchiveDetail() {
     if (!files || files.length === 0 || !archive) return;
 
     const selected = Array.from(files);
-    const remaining = Math.max(0, 4 - archive.media.length);
+    const remaining = Math.max(0, MAX_MEDIA_PER_ARCHIVE - archive.media.length);
     if (remaining === 0) {
-      setMediaError("Maximum of 4 media attachments reached.");
+      setMediaError(`Maximum of ${MAX_MEDIA_PER_ARCHIVE} media attachments reached.`);
       e.target.value = "";
       return;
     }
@@ -200,7 +200,7 @@ export default function ArchiveDetail() {
       setMediaError(
         `You can upload at most ${remaining} more ${
           remaining === 1 ? "file" : "files"
-        } (4 media max per archive).`
+        } (${MAX_MEDIA_PER_ARCHIVE} media max per archive).`
       );
       e.target.value = "";
       return;
@@ -440,9 +440,9 @@ export default function ArchiveDetail() {
             }}
           >
             <h3 className="section-title" style={{ margin: 0 }}>
-              Media Attachments ({archive.media.length} / 4)
+              Media Attachments ({archive.media.length} / {MAX_MEDIA_PER_ARCHIVE})
             </h3>
-            {archive.media.length < 4 && (
+            {archive.media.length < MAX_MEDIA_PER_ARCHIVE && (
               <label
                 className="btn btn-sm btn-primary"
                 style={{ cursor: mediaBusy ? "wait" : "pointer" }}

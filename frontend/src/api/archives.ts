@@ -7,6 +7,7 @@ import type {
   Media,
   SearchFilters,
   Tag,
+  TweetPreviewResponse,
   User,
 } from "../types/tweet";
 
@@ -32,6 +33,11 @@ export async function createArchive(payload: ArchiveCreatePayload): Promise<Arch
 
 export async function importArchive(payload: ArchiveImportPayload): Promise<Archive> {
   const res = await client.post<Archive>("/archives/import", payload);
+  return res.data;
+}
+
+export async function previewTweetUrl(url: string): Promise<TweetPreviewResponse> {
+  const res = await client.post<TweetPreviewResponse>("/import/preview", { url });
   return res.data;
 }
 
