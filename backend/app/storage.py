@@ -1,104 +1,417 @@
-import os
+import logging
+import mimetypes
+import re
+import shutil
+import struct
+import subprocess
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
 
 from fastapi import UploadFile
 
-
-
-BASE_DIR = "storage"
-
-
-
-MEDIA_DIR = os.path.join(
-    BASE_DIR,
-    "media"
-)
-
-
-
-AVATAR_DIR = os.path.join(
-    BASE_DIR,
-    "avatars"
-)
-
-
-
-os.makedirs(
-    MEDIA_DIR,
-    exist_ok=True
-)
-
-
-os.makedirs(
+from .config import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    ALLOWED_VIDEO_EXTENSIONS,
     AVATAR_DIR,
-    exist_ok=True
+    BACKEND_DIR,
+    MAX_AVATAR_SIZE,
+    MAX_IMAGE_SIZE,
+    MAX_VIDEO_SIZE,
+    MEDIA_DIR,
+    STORAGE_DIR,
+    THUMBNAIL_DIR,
+    ensure_storage_dirs,
 )
 
+logger = logging.getLogger(__name__)
+
+ensure_storage_dirs()
+
+UNSAFE_FILENAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
+
+MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+}
 
 
+class StorageValidationError(ValueError):
+    """Raised when an uploaded or downloaded file violates type/size rules."""
 
-def save_file(
-    file: UploadFile
-):
 
-    path = os.path.join(
+@dataclass
+class SavedMediaInfo:
+    filename: str
+    file_path: str
+    thumbnail_path: str | None
+    media_type: str
+    size: int
+    width: int | None
+    height: int | None
 
-        MEDIA_DIR,
 
-        file.filename
+def sanitize_filename(raw_name: str | None, fallback_ext: str = "") -> str:
+    base = Path(raw_name or "file").name
+    stem = UNSAFE_FILENAME_RE.sub("_", Path(base).stem).strip("._") or "file"
+    ext = Path(base).suffix.lower()
+    if not ext and fallback_ext:
+        ext = fallback_ext
+    ext = re.sub(r"[^a-z0-9.]", "", ext)
+    return f"{stem[:80]}{ext}"
 
+
+def _detect_from_magic(header: bytes) -> tuple[str, str] | None:
+    if len(header) >= 8 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image", ".png"
+    if len(header) >= 3 and header[:3] == b"\xff\xd8\xff":
+        return "image", ".jpg"
+    if len(header) >= 6 and header[:6] in (b"GIF87a", b"GIF89a"):
+        return "image", ".gif"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image", ".webp"
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand == b"qt  ":
+            return "video", ".mov"
+        return "video", ".mp4"
+    if len(header) >= 4 and header[:4] == b"\x1a\x45\xdf\xa3":
+        return "video", ".webm"
+    return None
+
+
+def detect_media_type(
+    filename: str | None,
+    content_type: str | None,
+    header: bytes = b"",
+) -> tuple[str, str]:
+    """Reliably classify uploaded file as ('image'|'video', extension)."""
+    magic = _detect_from_magic(header)
+    if magic:
+        return magic
+
+    ext = Path(filename or "").suffix.lower()
+    if ext in ALLOWED_IMAGE_EXTENSIONS:
+        return "image", ext
+    if ext in ALLOWED_VIDEO_EXTENSIONS:
+        return "video", ext
+
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in MIME_TO_EXT:
+        inferred_ext = MIME_TO_EXT[ct]
+        kind = "video" if ct.startswith("video/") else "image"
+        return kind, inferred_ext
+
+    guessed, _ = mimetypes.guess_type(filename or "")
+    if guessed in MIME_TO_EXT:
+        inferred_ext = MIME_TO_EXT[guessed]
+        kind = "video" if guessed.startswith("video/") else "image"
+        return kind, inferred_ext
+
+    raise StorageValidationError(
+        f"Unsupported media format (filename={filename!r}, content_type={content_type!r}). "
+        "Allowed images: jpg, png, gif, webp; allowed videos: mp4, webm, mov, m4v."
     )
 
 
-    with open(
-        path,
-        "wb"
-    ) as buffer:
+def get_image_dimensions(path: Path) -> tuple[int | None, int | None]:
+    """Read image width and height from file headers without external dependencies."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(32)
+            if len(head) < 10:
+                return None, None
 
-        buffer.write(
-            file.file.read()
-        )
+            # PNG
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                w, h = struct.unpack(">II", head[16:24])
+                return int(w), int(h)
+
+            # GIF
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                w, h = struct.unpack("<HH", head[6:10])
+                return int(w), int(h)
+
+            # WEBP
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                chunk = head[12:16]
+                if chunk == b"VP8X":
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return w, h
+                if chunk == b"VP8 ":
+                    w, h = struct.unpack("<HH", head[26:30])
+                    return w & 0x3FFF, h & 0x3FFF
+                if chunk == b"VP8L":
+                    bits = struct.unpack("<I", head[21:25])[0]
+                    w = (bits & 0x3FFF) + 1
+                    h = ((bits >> 14) & 0x3FFF) + 1
+                    return w, h
+
+            # JPEG
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    marker_start = f.read(1)
+                    if not marker_start:
+                        break
+                    if marker_start != b"\xff":
+                        continue
+                    marker = f.read(1)
+                    while marker == b"\xff":
+                        marker = f.read(1)
+                    if not marker:
+                        break
+                    code = marker[0]
+                    if code in (0xD8, 0xD9, 0x01) or (0xD0 <= code <= 0xD7):
+                        continue
+                    seg_len_bytes = f.read(2)
+                    if len(seg_len_bytes) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_bytes)[0]
+                    if code in (
+                        0xC0, 0xC1, 0xC2, 0xC3,
+                        0xC5, 0xC6, 0xC7,
+                        0xC9, 0xCA, 0xCB,
+                        0xCD, 0xCE, 0xCF,
+                    ):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return int(w), int(h)
+                        break
+                    f.seek(max(0, seg_len - 2), 1)
+    except Exception:
+        logger.debug("Failed to read image dimensions for %s", path, exc_info=True)
+    return None, None
 
 
-    return path
+def _find_ffmpeg() -> str | None:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
 
 
+def generate_video_thumbnail(video_path: Path) -> tuple[str | None, int | None, int | None]:
+    """Extract a JPEG thumbnail frame from a video using FFmpeg if available."""
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        logger.warning("FFmpeg not found; skipping thumbnail generation for %s", video_path.name)
+        return None, None, None
+
+    ensure_storage_dirs()
+    thumb_name = f"{video_path.stem}.jpg"
+    thumb_path = THUMBNAIL_DIR / thumb_name
+
+    for seek_pos in ("00:00:01", "00:00:00"):
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-ss",
+                    seek_pos,
+                    "-i",
+                    str(video_path),
+                    "-vframes",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(thumb_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            if result.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
+                w, h = get_image_dimensions(thumb_path)
+                rel = thumb_path.relative_to(BACKEND_DIR).as_posix()
+                return rel, w, h
+        except Exception:
+            logger.warning("FFmpeg thumbnail extraction failed for %s", video_path.name, exc_info=True)
+            break
+
+    if thumb_path.exists():
+        thumb_path.unlink(missing_ok=True)
+    return None, None, None
 
 
+def _write_stream_checked(
+    read_chunk,
+    dest_path: Path,
+    max_size: int,
+    initial_chunk: bytes = b"",
+) -> int:
+    total = 0
+    try:
+        with dest_path.open("wb") as out:
+            if initial_chunk:
+                total += len(initial_chunk)
+                if total > max_size:
+                    raise StorageValidationError(f"File exceeds maximum size of {max_size} bytes")
+                out.write(initial_chunk)
+            while True:
+                chunk = read_chunk(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_size:
+                    raise StorageValidationError(f"File exceeds maximum size of {max_size} bytes")
+                out.write(chunk)
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
 
-def save_avatar(
-    file: UploadFile,
-    user_id:int
-):
-
-    ext = ""
-
-    if "." in file.filename:
-
-        ext = "." + file.filename.split(".")[-1]
+    if total == 0:
+        dest_path.unlink(missing_ok=True)
+        raise StorageValidationError("Uploaded file is empty")
+    return total
 
 
-    filename = (
-        f"user_{user_id}{ext}"
+def save_media_upload(file: UploadFile) -> SavedMediaInfo:
+    ensure_storage_dirs()
+    file.file.seek(0)
+    header = file.file.read(65536)
+    if not header:
+        raise StorageValidationError("Uploaded file is empty")
+
+    media_type, ext = detect_media_type(file.filename, file.content_type, header)
+    max_size = MAX_VIDEO_SIZE if media_type == "video" else MAX_IMAGE_SIZE
+
+    clean_name = sanitize_filename(file.filename, fallback_ext=ext)
+    if not Path(clean_name).suffix:
+        clean_name = f"{clean_name}{ext}"
+
+    stored_name = f"{uuid.uuid4().hex[:12]}_{clean_name}"
+    dest_path = MEDIA_DIR / stored_name
+
+    size = _write_stream_checked(file.file.read, dest_path, max_size, initial_chunk=header)
+    rel_path = dest_path.relative_to(BACKEND_DIR).as_posix()
+
+    width: int | None = None
+    height: int | None = None
+    thumbnail_path: str | None = None
+
+    if media_type == "image":
+        width, height = get_image_dimensions(dest_path)
+    elif media_type == "video":
+        thumbnail_path, width, height = generate_video_thumbnail(dest_path)
+
+    return SavedMediaInfo(
+        filename=clean_name,
+        file_path=rel_path,
+        thumbnail_path=thumbnail_path,
+        media_type=media_type,
+        size=size,
+        width=width,
+        height=height,
     )
 
 
-    path = os.path.join(
+def save_avatar_upload(file: UploadFile, user_id: int) -> str:
+    ensure_storage_dirs()
+    file.file.seek(0)
+    header = file.file.read(65536)
+    if not header:
+        raise StorageValidationError("Uploaded avatar is empty")
 
-        AVATAR_DIR,
+    media_type, ext = detect_media_type(file.filename, file.content_type, header)
+    if media_type != "image":
+        raise StorageValidationError("Avatar must be an image file (jpg, png, gif, webp)")
 
-        filename
+    stored_name = f"user_{user_id}_{uuid.uuid4().hex[:8]}{ext}"
+    dest_path = AVATAR_DIR / stored_name
+    _write_stream_checked(file.file.read, dest_path, MAX_AVATAR_SIZE, initial_chunk=header)
+    return dest_path.relative_to(BACKEND_DIR).as_posix()
 
+
+def download_remote_file(
+    url: str,
+    *,
+    is_avatar: bool = False,
+    user_id: int | None = None,
+) -> SavedMediaInfo:
+    """Download a remote image/video or avatar locally with validation."""
+    ensure_storage_dirs()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise StorageValidationError("Only http and https URLs are supported")
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "TweetVault/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        content_type = resp.headers.get("Content-Type")
+        raw_name = Path(urllib.parse.unquote(parsed.path)).name or "remote_file"
+        header = resp.read(65536)
+        if not header:
+            raise StorageValidationError("Remote file is empty")
+
+        media_type, ext = detect_media_type(raw_name, content_type, header)
+        if is_avatar and media_type != "image":
+            raise StorageValidationError("Avatar URL must point to an image")
+
+        if is_avatar:
+            max_size = MAX_AVATAR_SIZE
+            target_dir = AVATAR_DIR
+            stored_name = f"user_{user_id or 'import'}_{uuid.uuid4().hex[:8]}{ext}"
+            clean_name = stored_name
+        else:
+            max_size = MAX_VIDEO_SIZE if media_type == "video" else MAX_IMAGE_SIZE
+            target_dir = MEDIA_DIR
+            clean_name = sanitize_filename(raw_name, fallback_ext=ext)
+            if not Path(clean_name).suffix:
+                clean_name = f"{clean_name}{ext}"
+            stored_name = f"{uuid.uuid4().hex[:12]}_{clean_name}"
+
+        dest_path = target_dir / stored_name
+        size = _write_stream_checked(resp.read, dest_path, max_size, initial_chunk=header)
+
+    rel_path = dest_path.relative_to(BACKEND_DIR).as_posix()
+    width: int | None = None
+    height: int | None = None
+    thumbnail_path: str | None = None
+
+    if media_type == "image":
+        width, height = get_image_dimensions(dest_path)
+    elif media_type == "video":
+        thumbnail_path, width, height = generate_video_thumbnail(dest_path)
+
+    return SavedMediaInfo(
+        filename=clean_name,
+        file_path=rel_path,
+        thumbnail_path=thumbnail_path,
+        media_type=media_type,
+        size=size,
+        width=width,
+        height=height,
     )
 
 
-    with open(
-        path,
-        "wb"
-    ) as buffer:
-
-        buffer.write(
-            file.file.read()
-        )
-
-
-    return path
+def delete_storage_file(rel_path: str | None) -> None:
+    if not rel_path:
+        return
+    try:
+        target = (BACKEND_DIR / rel_path).resolve()
+        storage_root = STORAGE_DIR.resolve()
+        if storage_root in target.parents and target.is_file():
+            target.unlink(missing_ok=True)
+    except Exception:
+        logger.warning("Failed to delete storage file %s", rel_path, exc_info=True)

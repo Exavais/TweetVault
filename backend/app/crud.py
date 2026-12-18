@@ -1,637 +1,496 @@
-from sqlalchemy.orm import Session
-from sqlalchemy.orm import joinedload
+from datetime import datetime, timezone
 
-from .models import Archive
-from .models import User
-from .models import Media
-from .models import Tag
-from .models import ArchiveTag
-from .models import Comment
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from .migrations import extract_tweet_id
+from .models import Archive, ArchiveTag, Comment, Media, Tag, User, utcnow
+from .storage import delete_storage_file
 
 
+class DuplicateArchiveError(Exception):
+    def __init__(self, existing: Archive):
+        self.existing = existing
+        super().__init__(f"Archive already exists (id={existing.id})")
 
-def create_archive(
-    db: Session,
-    archive
-):
 
-    db_archive = Archive(
+class DuplicateUserError(Exception):
+    def __init__(self, twitter_id: str):
+        self.twitter_id = twitter_id
+        super().__init__(f"User with twitter_id={twitter_id!r} already exists")
 
-        url=archive.url,
 
-        user_id=archive.user_id,
+def _normalize_dt(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
-        content=archive.content,
 
-        tweet_created_at=archive.tweet_created_at
-
+def _archive_loader_options():
+    return (
+        selectinload(Archive.user),
+        selectinload(Archive.media),
+        selectinload(Archive.tags),
     )
 
 
-    db.add(db_archive)
+def get_user(db: Session, user_id: int) -> User | None:
+    return db.query(User).filter(User.id == user_id).first()
 
+
+def list_users(db: Session) -> list[User]:
+    return db.query(User).order_by(User.id.asc()).all()
+
+
+def create_user(
+    db: Session,
+    *,
+    twitter_id: str,
+    username: str,
+    display_name: str | None = None,
+) -> User:
+    existing = db.query(User).filter(User.twitter_id == twitter_id).first()
+    if existing:
+        raise DuplicateUserError(twitter_id)
+
+    user = User(
+        twitter_id=twitter_id,
+        username=username,
+        display_name=display_name,
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise DuplicateUserError(twitter_id) from exc
+    db.refresh(user)
+    return user
+
+
+def update_user(
+    db: Session,
+    user_id: int,
+    *,
+    username: str | None = None,
+    display_name: str | None = None,
+) -> User | None:
+    user = get_user(db, user_id)
+    if user is None:
+        return None
+    if username is not None:
+        user.username = username
+    if display_name is not None:
+        user.display_name = display_name
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def get_or_create_user(
+    db: Session,
+    twitter_id: str,
+    username: str,
+    display_name: str | None = None,
+    avatar_path: str | None = None,
+) -> User:
+    """Find or create a User by twitter_id within the current transaction (no commit)."""
+    user = db.query(User).filter(User.twitter_id == twitter_id).first()
+    if user is None:
+        try:
+            with db.begin_nested():
+                user = User(
+                    twitter_id=twitter_id,
+                    username=username,
+                    display_name=display_name,
+                    avatar_path=avatar_path,
+                )
+                db.add(user)
+                db.flush()
+            return user
+        except IntegrityError:
+            user = db.query(User).filter(User.twitter_id == twitter_id).first()
+            if user is None:
+                raise
+
+    user.username = username
+    if display_name is not None:
+        user.display_name = display_name
+    if avatar_path is not None:
+        user.avatar_path = avatar_path
+    db.flush()
+    return user
+
+
+def find_existing_archive(
+    db: Session,
+    *,
+    url: str,
+    tweet_id: str | None,
+) -> Archive | None:
+    conditions = [Archive.url == url]
+    if tweet_id:
+        conditions.append(Archive.tweet_id == tweet_id)
+    return (
+        db.query(Archive)
+        .options(*_archive_loader_options())
+        .filter(or_(*conditions))
+        .first()
+    )
+
+
+def create_archive_with_user(
+    db: Session,
+    *,
+    url: str,
+    tweet_id: str | None,
+    twitter_id: str,
+    username: str,
+    display_name: str | None,
+    content: str,
+    tweet_created_at: datetime | None,
+    avatar_path: str | None = None,
+    tag_names: list[str] | None = None,
+    comment_texts: list[str] | None = None,
+) -> Archive:
+    resolved_tweet_id = tweet_id or extract_tweet_id(url)
+    existing = find_existing_archive(db, url=url, tweet_id=resolved_tweet_id)
+    if existing:
+        raise DuplicateArchiveError(existing)
+
+    try:
+        user = get_or_create_user(
+            db,
+            twitter_id=twitter_id,
+            username=username,
+            display_name=display_name,
+            avatar_path=avatar_path,
+        )
+        db_archive = Archive(
+            url=url,
+            tweet_id=resolved_tweet_id,
+            user_id=user.id,
+            content=content,
+            tweet_created_at=_normalize_dt(tweet_created_at),
+            saved_at=utcnow(),
+        )
+        db.add(db_archive)
+        db.flush()
+
+        for raw_tag in tag_names or []:
+            cleaned = raw_tag.strip().lstrip("#")
+            if cleaned:
+                _link_tag_in_tx(db, db_archive.id, cleaned)
+
+        for raw_comment in comment_texts or []:
+            cleaned = raw_comment.strip()
+            if cleaned:
+                db.add(Comment(archive_id=db_archive.id, content=cleaned))
+
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        existing = find_existing_archive(db, url=url, tweet_id=resolved_tweet_id)
+        if existing:
+            raise DuplicateArchiveError(existing) from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    return get_archive(db, db_archive.id)  # type: ignore[return-value]
+
+
+def get_archives(db: Session) -> list[Archive]:
+    return (
+        db.query(Archive)
+        .options(*_archive_loader_options())
+        .order_by(
+            Archive.tweet_created_at.is_(None).asc(),
+            Archive.tweet_created_at.desc(),
+            Archive.saved_at.desc(),
+            Archive.id.desc(),
+        )
+        .all()
+    )
+
+
+def get_archive(db: Session, archive_id: int) -> Archive | None:
+    return (
+        db.query(Archive)
+        .options(*_archive_loader_options())
+        .filter(Archive.id == archive_id)
+        .first()
+    )
+
+
+def delete_archive(db: Session, archive_id: int) -> bool:
+    item = get_archive(db, archive_id)
+    if item is None:
+        return False
+
+    paths_to_remove: list[str] = []
+    for m in item.media:
+        if m.file_path:
+            paths_to_remove.append(m.file_path)
+        if m.thumbnail_path:
+            paths_to_remove.append(m.thumbnail_path)
+
+    db.delete(item)
     db.commit()
 
-    db.refresh(db_archive)
+    for rel_path in paths_to_remove:
+        delete_storage_file(rel_path)
 
-    return db_archive
-
-
-
+    return True
 
 
-def get_archives(
-    db: Session
-):
-
-    return (
-
-        db.query(Archive)
-
-        .options(
-
-            joinedload(Archive.user),
-
-            joinedload(Archive.media)
-
-        )
-
-        .all()
-
-    )
+def get_media(db: Session, media_id: int) -> Media | None:
+    return db.query(Media).filter(Media.id == media_id).first()
 
 
+def count_archive_media(db: Session, archive_id: int) -> int:
+    return db.query(Media).filter(Media.archive_id == archive_id).count()
 
 
-
-def get_archive(
+def set_media_spoiler(
     db: Session,
-    archive_id: int
-):
-
-    return (
-
-        db.query(Archive)
-
-        .options(
-
-            joinedload(Archive.user),
-
-            joinedload(Archive.media)
-
-        )
-
-        .filter(
-
-            Archive.id == archive_id
-
-        )
-
-        .first()
-
-    )
-
-
-
-
-
-def delete_archive(
-    db: Session,
-    archive_id: int
-):
-
-    item = get_archive(
-
-        db,
-
-        archive_id
-
-    )
-
-
-    if item:
-
-        db.delete(item)
-
-        db.commit()
-
-
-    return item
-
-
-
-
-
-def get_media(
-    db: Session,
-    media_id: int
-):
-
-    return (
-
-        db.query(Media)
-
-        .filter(
-
-            Media.id == media_id
-
-        )
-
-        .first()
-
-    )
-
-
-
-
-
-def toggle_media_spoiler(
-    db: Session,
-    media_id: int
-):
-
-    media = get_media(
-
-        db,
-
-        media_id
-
-    )
-
-
-    if media:
-
-        media.spoiler = not media.spoiler
-
-        db.commit()
-
-        db.refresh(media)
-
-
+    media_id: int,
+    spoiler: bool | None = None,
+) -> Media | None:
+    media = get_media(db, media_id)
+    if media is None:
+        return None
+    media.spoiler = (not media.spoiler) if spoiler is None else spoiler
+    db.commit()
+    db.refresh(media)
     return media
 
 
+def delete_media(db: Session, media_id: int) -> bool:
+    media = get_media(db, media_id)
+    if media is None:
+        return False
+    file_path = media.file_path
+    thumb_path = media.thumbnail_path
+    db.delete(media)
+    db.commit()
+    delete_storage_file(file_path)
+    delete_storage_file(thumb_path)
+    return True
 
 
-
-def create_tag(
-    db: Session,
-    name: str
-):
-
-    tag = (
-
-        db.query(Tag)
-
-        .filter(
-
-            Tag.name == name
-
-        )
-
-        .first()
-
-    )
+def list_all_tags(db: Session) -> list[Tag]:
+    return db.query(Tag).order_by(Tag.name.asc()).all()
 
 
-    if tag:
-
+def _get_or_create_tag_in_tx(db: Session, name: str) -> Tag:
+    tag = db.query(Tag).filter(Tag.name == name).first()
+    if tag is not None:
+        return tag
+    try:
+        with db.begin_nested():
+            tag = Tag(name=name)
+            db.add(tag)
+            db.flush()
+        return tag
+    except IntegrityError:
+        tag = db.query(Tag).filter(Tag.name == name).first()
+        if tag is None:
+            raise
         return tag
 
 
-
-    tag = Tag(
-
-        name=name
-
-    )
-
-
-    db.add(tag)
-
-    db.commit()
-
-    db.refresh(tag)
-
-
-    return tag
-
-
-
-
-
-def add_tag_to_archive(
-    db: Session,
-    archive_id: int,
-    tag_name: str
-):
-
-    tag = create_tag(
-
-        db,
-
-        tag_name
-
-    )
-
-
-    relation = ArchiveTag(
-
-        archive_id=archive_id,
-
-        tag_id=tag.id
-
-    )
-
-
-    db.add(relation)
-
-    db.commit()
-
-
-    return tag
-
-
-
-
-
-def get_archive_tags(
-    db: Session,
-    archive_id: int
-):
-
-    return (
-
-        db.query(Tag)
-
-        .join(
-
-            ArchiveTag,
-
-            Tag.id == ArchiveTag.tag_id
-
-        )
-
-        .filter(
-
-            ArchiveTag.archive_id == archive_id
-
-        )
-
-        .all()
-
-    )
-
-
-
-
-
-def remove_tag_from_archive(
-    db: Session,
-    archive_id: int,
-    tag_id: int
-):
-
-    relation = (
-
+def _link_tag_in_tx(db: Session, archive_id: int, tag_name: str) -> Tag:
+    tag = _get_or_create_tag_in_tx(db, tag_name)
+    exists = (
         db.query(ArchiveTag)
-
-        .filter(
-
-            ArchiveTag.archive_id == archive_id,
-
-            ArchiveTag.tag_id == tag_id
-
-        )
-
+        .filter(ArchiveTag.archive_id == archive_id, ArchiveTag.tag_id == tag.id)
         .first()
-
     )
+    if exists is None:
+        try:
+            with db.begin_nested():
+                db.add(ArchiveTag(archive_id=archive_id, tag_id=tag.id))
+                db.flush()
+        except IntegrityError:
+            pass
+    return tag
 
 
-    if relation:
-
-        db.delete(relation)
-
-        db.commit()
-
-
-    return relation
-
-
-
-
-
-def create_comment(
-    db: Session,
-    archive_id: int,
-    content: str
-):
-
-    comment = Comment(
-
-        archive_id=archive_id,
-
-        content=content
-
-    )
-
-
-    db.add(comment)
-
+def add_tag_to_archive(db: Session, archive_id: int, tag_name: str) -> Tag | None:
+    archive = db.query(Archive).filter(Archive.id == archive_id).first()
+    if archive is None:
+        return None
+    tag = _link_tag_in_tx(db, archive_id, tag_name)
     db.commit()
-
-    db.refresh(comment)
-
-
-    return comment
+    db.refresh(tag)
+    return tag
 
 
-
-
-
-def get_comments(
-    db: Session,
-    archive_id: int
-):
-
+def get_archive_tags(db: Session, archive_id: int) -> list[Tag]:
     return (
-
-        db.query(Comment)
-
-        .filter(
-
-            Comment.archive_id == archive_id
-
-        )
-
+        db.query(Tag)
+        .join(ArchiveTag, Tag.id == ArchiveTag.tag_id)
+        .filter(ArchiveTag.archive_id == archive_id)
+        .order_by(Tag.name.asc())
         .all()
-
     )
 
 
-
-
-
-def update_comment(
-    db: Session,
-    comment_id: int,
-    content: str
-):
-
-    comment = (
-
-        db.query(Comment)
-
-        .filter(
-
-            Comment.id == comment_id
-
-        )
-
+def remove_tag_from_archive(db: Session, archive_id: int, tag_id: int) -> bool:
+    relation = (
+        db.query(ArchiveTag)
+        .filter(ArchiveTag.archive_id == archive_id, ArchiveTag.tag_id == tag_id)
         .first()
-
     )
+    if relation is None:
+        return False
+    db.delete(relation)
+    db.commit()
+    return True
 
 
-    if comment:
-
-        comment.content = content
-
-        db.commit()
-
-        db.refresh(comment)
-
-
+def create_comment(db: Session, archive_id: int, content: str) -> Comment | None:
+    archive = db.query(Archive).filter(Archive.id == archive_id).first()
+    if archive is None:
+        return None
+    comment = Comment(archive_id=archive_id, content=content)
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
     return comment
 
 
-
-
-
-def delete_comment(
-    db: Session,
-    comment_id: int
-):
-
-    comment = (
-
+def get_comments(db: Session, archive_id: int) -> list[Comment]:
+    return (
         db.query(Comment)
-
-        .filter(
-
-            Comment.id == comment_id
-
-        )
-
-        .first()
-
+        .filter(Comment.archive_id == archive_id)
+        .order_by(Comment.created_at.asc(), Comment.id.asc())
+        .all()
     )
 
 
-    if comment:
-
-        db.delete(comment)
-
-        db.commit()
-
-
+def update_comment(db: Session, comment_id: int, content: str) -> Comment | None:
+    comment = db.query(Comment).filter(Comment.id == comment_id).first()
+    if comment is None:
+        return None
+    comment.content = content
+    comment.updated_at = utcnow()
+    db.commit()
+    db.refresh(comment)
     return comment
 
 
-
+def delete_comment(db: Session, comment_id: int) -> bool:
+    comment = db.query(Comment).filter(Comment.id == comment_id).first()
+    if comment is None:
+        return False
+    db.delete(comment)
+    db.commit()
+    return True
 
 
 def search_archives(
     db: Session,
+    *,
     author: str | None = None,
     keyword: str | None = None,
     tag: str | None = None,
     comment: str | None = None,
-    tweet_start=None,
-    tweet_end=None,
-    saved_start=None,
-    saved_end=None
-):
+    media_type: str | None = None,
+    has_media: bool | None = None,
+    tweet_start: datetime | None = None,
+    tweet_end: datetime | None = None,
+    saved_start: datetime | None = None,
+    saved_end: datetime | None = None,
+) -> list[Archive]:
+    query = db.query(Archive).options(*_archive_loader_options())
 
-    query = db.query(Archive)
+    if author and author.strip():
+        needle = f"%{author.strip().lstrip('@')}%"
+        query = query.join(Archive.user).filter(
+            or_(User.username.ilike(needle), User.display_name.ilike(needle))
+        )
 
+    if keyword and keyword.strip():
+        query = query.filter(Archive.content.ilike(f"%{keyword.strip()}%"))
 
+    if tweet_start is not None:
+        query = query.filter(Archive.tweet_created_at >= _normalize_dt(tweet_start))
 
-    if author:
+    if tweet_end is not None:
+        query = query.filter(Archive.tweet_created_at <= _normalize_dt(tweet_end))
 
+    if saved_start is not None:
+        query = query.filter(Archive.saved_at >= _normalize_dt(saved_start))
+
+    if saved_end is not None:
+        query = query.filter(Archive.saved_at <= _normalize_dt(saved_end))
+
+    if tag and tag.strip():
+        tag_needle = f"%{tag.strip().lstrip('#')}%"
         query = (
-
-            query
-
-            .join(
-
-                User
-
-            )
-
-            .filter(
-
-                User.username.contains(author)
-
-            )
-
+            query.join(ArchiveTag, Archive.id == ArchiveTag.archive_id)
+            .join(Tag, Tag.id == ArchiveTag.tag_id)
+            .filter(Tag.name.ilike(tag_needle))
         )
 
-
-
-    if keyword:
-
-        query = query.filter(
-
-            Archive.content.contains(keyword)
-
+    if comment and comment.strip():
+        query = query.join(Comment, Archive.id == Comment.archive_id).filter(
+            Comment.content.ilike(f"%{comment.strip()}%")
         )
 
+    if media_type and media_type.strip().lower() in ("image", "video"):
+        mt = media_type.strip().lower()
+        query = query.filter(Archive.media.any(Media.media_type == mt))
 
+    if has_media is True:
+        query = query.filter(Archive.media.any())
+    elif has_media is False:
+        query = query.filter(~Archive.media.any())
 
-    if tweet_start:
-
-        query = query.filter(
-
-            Archive.tweet_created_at >= tweet_start
-
+    return (
+        query.distinct()
+        .order_by(
+            Archive.tweet_created_at.is_(None).asc(),
+            Archive.tweet_created_at.desc(),
+            Archive.saved_at.desc(),
+            Archive.id.desc(),
         )
-
-
-
-    if tweet_end:
-
-        query = query.filter(
-
-            Archive.tweet_created_at <= tweet_end
-
-        )
-
-
-
-    if saved_start:
-
-        query = query.filter(
-
-            Archive.saved_at >= saved_start
-
-        )
-
-
-
-    if saved_end:
-
-        query = query.filter(
-
-            Archive.saved_at <= saved_end
-
-        )
-
-
-
-    if tag:
-
-        query = (
-
-            query
-
-            .join(
-
-                ArchiveTag,
-
-                Archive.id == ArchiveTag.archive_id
-
-            )
-
-            .join(
-
-                Tag,
-
-                Tag.id == ArchiveTag.tag_id
-
-            )
-
-            .filter(
-
-                Tag.name.contains(tag)
-
-            )
-
-        )
-
-
-
-    if comment:
-
-        query = (
-
-            query
-
-            .join(
-
-                Comment,
-
-                Archive.id == Comment.archive_id
-
-            )
-
-            .filter(
-
-                Comment.content.contains(comment)
-
-            )
-
-        )
-
-
-
-    return query.distinct().all()
-
-
-
+        .all()
+    )
 
 
 def get_timeline(
     db: Session,
-    author=None
-):
+    *,
+    author: str | None = None,
+    tag: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[Archive]:
+    query = db.query(Archive).options(*_archive_loader_options())
 
-    query = (
+    if author and author.strip():
+        clean_author = author.strip().lstrip("@")
+        query = query.filter(Archive.user.has(User.username.ilike(clean_author)))
 
-        db.query(Archive)
+    if tag and tag.strip():
+        clean_tag = tag.strip().lstrip("#")
+        query = query.filter(Archive.tags.any(Tag.name.ilike(clean_tag)))
 
-        .options(
-
-            joinedload(
-                Archive.media
-            ),
-
-            joinedload(
-                Archive.user
-            )
-
+    return (
+        query.order_by(
+            Archive.tweet_created_at.is_(None).asc(),
+            Archive.tweet_created_at.desc(),
+            Archive.saved_at.desc(),
+            Archive.id.desc(),
         )
-
+        .offset(max(0, offset))
+        .limit(min(max(1, limit), 500))
+        .all()
     )
-
-
-    if author:
-
-        query = query.filter(
-
-            Archive.user.has(
-
-                User.username == author
-
-            )
-
-        )
-
-
-
-    return query.order_by(
-
-        Archive.tweet_created_at.desc()
-
-    ).all()

@@ -1,0 +1,31 @@
+import os
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+STORAGE_DIR = BACKEND_DIR / "storage"
+MEDIA_DIR = STORAGE_DIR / "media"
+AVATAR_DIR = STORAGE_DIR / "avatars"
+THUMBNAIL_DIR = STORAGE_DIR / "thumbnails"
+
+DEFAULT_DB_PATH = BACKEND_DIR / "tweetvault.db"
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH.as_posix()}")
+
+MAX_MEDIA_PER_ARCHIVE = int(os.getenv("MAX_MEDIA_PER_ARCHIVE", "4"))
+MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", str(20 * 1024 * 1024)))   # 20 MB
+MAX_VIDEO_SIZE = int(os.getenv("MAX_VIDEO_SIZE", str(200 * 1024 * 1024)))  # 200 MB
+MAX_AVATAR_SIZE = int(os.getenv("MAX_AVATAR_SIZE", str(10 * 1024 * 1024))) # 10 MB
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
+
+_raw_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+)
+CORS_ORIGINS = [origin.strip() for origin in _raw_origins.split(",") if origin.strip()]
+
+
+def ensure_storage_dirs() -> None:
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
+    THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,554 @@
+import json
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import unittest
+import urllib.parse
+import zlib
+from pathlib import Path
+
+import anyio
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+
+def make_png_bytes(width: int = 16, height: int = 12) -> bytes:
+    """Create a valid minimal PNG image of the requested dimensions."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + (b"\x40\x80\xc0" * width) for _ in range(height))
+    idat = zlib.compress(raw)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def make_mp4_header_bytes() -> bytes:
+    """Create a minimal MP4 ftyp header payload for type detection tests."""
+    return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x00" * 64)
+
+
+class ASGIResponse:
+    def __init__(self, status_code: int, headers: dict[str, str], body: bytes):
+        self.status_code = status_code
+        self.headers = headers
+        self.content = body
+
+    def json(self):
+        return json.loads(self.content.decode("utf-8"))
+
+
+class SimpleASGIClient:
+    """Zero-dependency ASGI test client using anyio (already installed with FastAPI)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body=None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
+    ) -> ASGIResponse:
+        query_string = urllib.parse.urlencode(params or {}, doseq=True).encode("utf-8")
+        headers: list[tuple[bytes, bytes]] = []
+        body = b""
+
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            headers.append((b"content-type", b"application/json"))
+        elif files is not None:
+            boundary = "----TweetVaultTestBoundary987654"
+            parts: list[bytes] = []
+            for field_name, (filename, content, content_type) in files.items():
+                parts.append(f"--{boundary}\r\n".encode("utf-8"))
+                parts.append(
+                    f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
+                )
+                parts.append(f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"))
+                parts.append(content)
+                parts.append(b"\r\n")
+            parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+            body = b"".join(parts)
+            headers.append((b"content-type", f"multipart/form-data; boundary={boundary}".encode("utf-8")))
+
+        headers.append((b"content-length", str(len(body)).encode("utf-8")))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method.upper(),
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("utf-8"),
+            "query_string": query_string,
+            "headers": headers,
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+
+        status_code = 500
+        resp_headers: dict[str, str] = {}
+        chunks: list[bytes] = []
+        sent_body = False
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                for k, v in message.get("headers", []):
+                    resp_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+
+        async def runner():
+            await self.app(scope, receive, send)
+
+        anyio.run(runner)
+        return ASGIResponse(status_code, resp_headers, b"".join(chunks))
+
+    def get(self, path: str, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path: str, **kwargs):
+        return self.request("POST", path, **kwargs)
+
+    def patch(self, path: str, **kwargs):
+        return self.request("PATCH", path, **kwargs)
+
+    def delete(self, path: str, **kwargs):
+        return self.request("DELETE", path, **kwargs)
+
+
+class TweetVaultAPITestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_dir = Path(tempfile.mkdtemp(prefix="tweetvault_test_"))
+        cls.db_path = cls.temp_dir / "test.db"
+        os.environ["DATABASE_URL"] = f"sqlite:///{cls.db_path.as_posix()}"
+
+        import app.config as config_mod
+        import app.database as db_mod
+        import app.main as main_mod
+        import app.storage as storage_mod
+
+        cls.config_mod = config_mod
+        cls.db_mod = db_mod
+        cls.main_mod = main_mod
+        cls.storage_mod = storage_mod
+
+        # Redirect storage paths into temp_dir so tests never touch real storage
+        cls._orig_paths = (
+            config_mod.BACKEND_DIR,
+            config_mod.STORAGE_DIR,
+            config_mod.MEDIA_DIR,
+            config_mod.AVATAR_DIR,
+            config_mod.THUMBNAIL_DIR,
+        )
+        cls.test_storage = cls.temp_dir / "storage"
+        for mod in (config_mod, storage_mod):
+            mod.BACKEND_DIR = cls.temp_dir
+            mod.STORAGE_DIR = cls.test_storage
+            mod.MEDIA_DIR = cls.test_storage / "media"
+            mod.AVATAR_DIR = cls.test_storage / "avatars"
+            mod.THUMBNAIL_DIR = cls.test_storage / "thumbnails"
+        config_mod.ensure_storage_dirs()
+
+        # Override DB engine/session for isolated tests
+        cls.engine = create_engine(
+            f"sqlite:///{cls.db_path.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        cls.TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=cls.engine)
+
+        def override_get_db():
+            db = cls.TestingSessionLocal()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        main_mod.app.dependency_overrides[db_mod.get_db] = override_get_db
+        cls.client = SimpleASGIClient(main_mod.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.main_mod.app.dependency_overrides.clear()
+        cls.engine.dispose()
+        shutil.rmtree(cls.temp_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.db_mod.Base.metadata.drop_all(bind=self.engine)
+        self.db_mod.Base.metadata.create_all(bind=self.engine)
+
+    def test_user_and_tweet_deduplication(self):
+        payload1 = {
+            "url": "https://x.com/alice/status/100001",
+            "twitter_id": "tw_alice_1",
+            "username": "@alice",
+            "display_name": "Alice Old",
+            "content": "First post",
+            "tweet_created_at": "2026-08-20T10:00:00Z",
+        }
+        r1 = self.client.post("/api/archives", json_body=payload1)
+        self.assertEqual(r1.status_code, 200)
+        a1 = r1.json()
+        self.assertEqual(a1["tweet_id"], "100001")
+        self.assertEqual(a1["user"]["username"], "alice")
+        self.assertTrue(a1["saved_at"].endswith("Z") or "+00:00" in a1["saved_at"])
+
+        # Upload avatar for alice
+        av = self.client.post(
+            f"/api/users/{a1['user']['id']}/avatar/upload",
+            files={"file": ("avatar.png", make_png_bytes(64, 64), "image/png")},
+        )
+        self.assertEqual(av.status_code, 200)
+        avatar_path = av.json()["avatar_path"]
+        self.assertTrue(avatar_path.startswith("storage/avatars/"))
+
+        # Second post by same twitter_id with renamed username should reuse user and keep avatar
+        payload2 = {
+            "url": "https://x.com/alice_new/status/100002",
+            "twitter_id": "tw_alice_1",
+            "username": "alice_new",
+            "display_name": None,
+            "content": "Second post",
+            "tweet_created_at": "2026-08-21T10:00:00Z",
+        }
+        r2 = self.client.post("/api/archives", json_body=payload2)
+        self.assertEqual(r2.status_code, 200)
+        a2 = r2.json()
+        self.assertEqual(a2["user"]["id"], a1["user"]["id"])
+        self.assertEqual(a2["user"]["username"], "alice_new")
+        self.assertEqual(a2["user"]["display_name"], "Alice Old")
+        self.assertEqual(a2["user"]["avatar_path"], avatar_path)
+
+        users = self.client.get("/api/users").json()
+        self.assertEqual(len(users), 1)
+
+        # Duplicate tweet_id with different URL should return 409 and NOT create new user
+        dup = self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://twitter.com/alice/status/100001",
+                "twitter_id": "tw_other_999",
+                "username": "other",
+                "content": "Dup",
+            },
+        )
+        self.assertEqual(dup.status_code, 409)
+        self.assertEqual(len(self.client.get("/api/users").json()), 1)
+
+    def test_timeline_ordering_and_nulls_last(self):
+        self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/u/status/1",
+                "twitter_id": "u1",
+                "username": "u",
+                "content": "No time",
+                "tweet_created_at": None,
+            },
+        )
+        self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/u/status/2",
+                "twitter_id": "u1",
+                "username": "u",
+                "content": "Older",
+                "tweet_created_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/u/status/3",
+                "twitter_id": "u1",
+                "username": "u",
+                "content": "Newest",
+                "tweet_created_at": "2026-09-01T00:00:00Z",
+            },
+        )
+
+        tl = self.client.get("/api/timeline").json()
+        self.assertEqual([item["content"] for item in tl], ["Newest", "Older", "No time"])
+
+    def test_media_upload_validation_limit_and_spoiler(self):
+        archive = self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/m/status/500",
+                "twitter_id": "m1",
+                "username": "media_user",
+                "content": "With media",
+            },
+        ).json()
+        aid = archive["id"]
+
+        # Upload PNG image
+        img_resp = self.client.post(
+            f"/api/archives/{aid}/media/upload",
+            files={"file": ("photo.png", make_png_bytes(320, 180), "image/png")},
+        )
+        self.assertEqual(img_resp.status_code, 200)
+        img = img_resp.json()
+        self.assertEqual(img["media_type"], "image")
+        self.assertEqual(img["width"], 320)
+        self.assertEqual(img["height"], 180)
+        self.assertTrue(img["spoiler"])
+        self.assertTrue((self.temp_dir / img["file_path"]).exists())
+
+        # Upload MP4 video
+        vid_resp = self.client.post(
+            f"/api/archives/{aid}/media/upload",
+            files={"file": ("clip.mp4", make_mp4_header_bytes(), "video/mp4")},
+        )
+        self.assertEqual(vid_resp.status_code, 200)
+        vid = vid_resp.json()
+        self.assertEqual(vid["media_type"], "video")
+
+        # Reject unsupported txt file
+        bad = self.client.post(
+            f"/api/archives/{aid}/media/upload",
+            files={"file": ("notes.txt", b"hello world", "text/plain")},
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Toggle spoiler explicitly and implicitly
+        sp1 = self.client.patch(f"/api/media/{img['id']}/spoiler", json_body={"spoiler": False})
+        self.assertEqual(sp1.status_code, 200)
+        self.assertFalse(sp1.json()["spoiler"])
+        sp2 = self.client.patch(f"/api/media/{img['id']}/spoiler")
+        self.assertTrue(sp2.json()["spoiler"])
+
+        # Fill up to 4 media, then verify 5th is rejected
+        for idx in range(2):
+            r = self.client.post(
+                f"/api/archives/{aid}/media/upload",
+                files={"file": (f"extra_{idx}.png", make_png_bytes(10, 10), "image/png")},
+            )
+            self.assertEqual(r.status_code, 200)
+
+        fifth = self.client.post(
+            f"/api/archives/{aid}/media/upload",
+            files={"file": ("fifth.png", make_png_bytes(10, 10), "image/png")},
+        )
+        self.assertEqual(fifth.status_code, 400)
+
+        # Delete archive removes media file from disk
+        del_resp = self.client.delete(f"/api/archives/{aid}")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse((self.temp_dir / img["file_path"]).exists())
+        self.assertEqual(self.client.get(f"/api/archives/{aid}").status_code, 404)
+
+    def test_real_video_thumbnail_generation(self):
+        ffmpeg = self.storage_mod._find_ffmpeg()
+        self.assertIsNotNone(ffmpeg, "FFmpeg must be available for video thumbnail extraction")
+
+        sample_mp4 = self.temp_dir / "sample_real.mp4"
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1d9bf0:s=160x120:d=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(sample_mp4),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="ignore"))
+        video_bytes = sample_mp4.read_bytes()
+
+        archive = self.client.post(
+            "/api/archives",
+            json_body={
+                "url": "https://x.com/vid/status/888001",
+                "twitter_id": "vid_u1",
+                "username": "videomaker",
+                "content": "Video clip with generated thumbnail",
+            },
+        ).json()
+        aid = archive["id"]
+
+        resp = self.client.post(
+            f"/api/archives/{aid}/media/upload",
+            files={"file": ("demo.mp4", video_bytes, "video/mp4")},
+        )
+        self.assertEqual(resp.status_code, 200)
+        media = resp.json()
+        self.assertEqual(media["media_type"], "video")
+        self.assertIsNotNone(media["thumbnail_path"])
+        self.assertTrue(media["thumbnail_path"].startswith("storage/thumbnails/"))
+        self.assertEqual(media["width"], 160)
+        self.assertEqual(media["height"], 120)
+
+        video_file = self.temp_dir / media["file_path"]
+        thumb_file = self.temp_dir / media["thumbnail_path"]
+        self.assertTrue(video_file.exists())
+        self.assertTrue(thumb_file.exists())
+        self.assertEqual(thumb_file.read_bytes()[:3], b"\xff\xd8\xff")
+
+        # Deleting media removes both video and generated thumbnail
+        del_resp = self.client.delete(f"/api/media/{media['id']}")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse(video_file.exists())
+        self.assertFalse(thumb_file.exists())
+
+    def test_tags_comments_search_and_import(self):
+        imp = self.client.post(
+            "/api/archives/import",
+            json_body={
+                "url": "https://x.com/dev/status/9001",
+                "twitter_id": "dev_9001",
+                "username": "devhero",
+                "display_name": "Dev Hero",
+                "content": "FastAPI + React Carousel rocks!",
+                "tweet_created_at": "2026-10-01T12:00:00Z",
+                "tags": ["Python", "React", "Python"],
+                "comments": ["Great reference tweet"],
+            },
+        )
+        self.assertEqual(imp.status_code, 200)
+        archive = imp.json()
+        aid = archive["id"]
+        self.assertEqual(len(archive["tags"]), 2)
+
+        # Duplicate tag add is idempotent
+        t_dup = self.client.post(f"/api/archives/{aid}/tags", json_body={"name": "#Python"})
+        self.assertEqual(t_dup.status_code, 200)
+        self.assertEqual(len(self.client.get(f"/api/archives/{aid}/tags").json()), 2)
+
+        # Comment CRUD
+        comments = self.client.get(f"/api/archives/{aid}/comments").json()
+        self.assertEqual(len(comments), 1)
+        cid = comments[0]["id"]
+        upd = self.client.patch(f"/api/comments/{cid}", json_body={"content": "Updated note"})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["content"], "Updated note")
+
+        # Search filters
+        s_kw = self.client.get("/api/search", params={"keyword": "carousel"}).json()
+        self.assertEqual(len(s_kw), 1)
+        s_tag = self.client.get("/api/search", params={"tag": "react"}).json()
+        self.assertEqual(len(s_tag), 1)
+        s_cmt = self.client.get("/api/search", params={"comment": "Updated"}).json()
+        self.assertEqual(len(s_cmt), 1)
+        s_author = self.client.get("/api/search", params={"author": "Dev Hero"}).json()
+        self.assertEqual(len(s_author), 1)
+        s_none = self.client.get("/api/search", params={"media_type": "video"}).json()
+        self.assertEqual(len(s_none), 0)
+
+        # Delete comment & tag
+        self.assertEqual(self.client.delete(f"/api/comments/{cid}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/comments/{cid}").status_code, 404)
+        tag_id = archive["tags"][0]["id"]
+        self.assertEqual(self.client.delete(f"/api/archives/{aid}/tags/{tag_id}").status_code, 200)
+
+    def test_legacy_sqlite_migration(self):
+        from app.migrations import run_startup_migrations
+
+        legacy_db = self.temp_dir / "legacy.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                twitter_id VARCHAR NOT NULL,
+                username VARCHAR NOT NULL,
+                display_name VARCHAR,
+                avatar_path VARCHAR
+            );
+            CREATE TABLE archives (
+                id INTEGER PRIMARY KEY,
+                url VARCHAR UNIQUE,
+                user_id INTEGER NOT NULL,
+                content TEXT,
+                tweet_created_at DATETIME,
+                saved_at DATETIME
+            );
+            CREATE TABLE media (
+                id INTEGER PRIMARY KEY,
+                archive_id INTEGER,
+                filename VARCHAR,
+                file_path VARCHAR,
+                thumbnail_path VARCHAR,
+                media_type VARCHAR,
+                size INTEGER,
+                spoiler BOOLEAN
+            );
+            CREATE TABLE tags (
+                id INTEGER PRIMARY KEY,
+                name VARCHAR UNIQUE NOT NULL,
+                created_at DATETIME
+            );
+            CREATE TABLE archive_tags (
+                id INTEGER PRIMARY KEY,
+                archive_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                created_at DATETIME
+            );
+            INSERT INTO users VALUES (1, '', 'elonmusk', 'Elon', 'storage/avatars/user_1.png');
+            INSERT INTO users VALUES (2, '123456', 'dup1', 'Dup 1', NULL);
+            INSERT INTO users VALUES (3, '123456', 'dup2', 'Dup 2', NULL);
+            INSERT INTO archives VALUES (1, 'https://x.com/elonmusk/status/777888', 1, 'hi', NULL, '2026-08-30 10:00:00');
+            INSERT INTO archives VALUES (2, 'https://x.com/dup2/status/999000', 3, 'dup user archive', NULL, '2026-08-30 11:00:00');
+            INSERT INTO media VALUES (1, 1, 'a.png', 'storage/media/a.png', NULL, 'image/png', 100, 1);
+            INSERT INTO tags VALUES (1, 'ai', '2026-08-30 10:00:00');
+            INSERT INTO archive_tags VALUES (1, 1, 1, '2026-08-30 10:00:00');
+            INSERT INTO archive_tags VALUES (2, 1, 1, '2026-08-30 10:00:00');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        leg_engine = create_engine(f"sqlite:///{legacy_db.as_posix()}")
+        run_startup_migrations(leg_engine)
+        leg_engine.dispose()
+
+        conn = sqlite3.connect(legacy_db)
+        users = conn.execute("SELECT id, twitter_id FROM users ORDER BY id").fetchall()
+        archives = conn.execute("SELECT id, tweet_id, user_id FROM archives ORDER BY id").fetchall()
+        media = conn.execute("SELECT media_type FROM media").fetchall()
+        atags = conn.execute("SELECT COUNT(*) FROM archive_tags").fetchone()[0]
+        conn.close()
+
+        self.assertEqual(users, [(1, "legacy_1"), (2, "123456")])
+        self.assertEqual(archives, [(1, "777888", 1), (2, "999000", 2)])
+        self.assertEqual(media, [("image",)])
+        self.assertEqual(atags, 1)
+        self.assertTrue((self.temp_dir / "legacy.db.bak").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

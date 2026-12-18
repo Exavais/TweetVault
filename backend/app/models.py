@@ -1,255 +1,166 @@
-from sqlalchemy import Column
-from sqlalchemy import Integer
-from sqlalchemy import String
-from sqlalchemy import Text
-from sqlalchemy import DateTime
+from datetime import datetime, timezone
 
-from datetime import datetime
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import relationship
 
 from .database import Base
 
-from sqlalchemy import Boolean
-from sqlalchemy import ForeignKey
 
-from sqlalchemy import Table
-from sqlalchemy import DateTime
-from sqlalchemy.sql import func
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
-from sqlalchemy.orm import relationship
+
+class UTCDateTime(TypeDecorator):
+    """Stores UTC datetimes and always returns timezone-aware UTC datetimes."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 class User(Base):
-
     __tablename__ = "users"
 
+    id = Column(Integer, primary_key=True, index=True)
+    twitter_id = Column(String, nullable=False, unique=True, index=True)
+    username = Column(String, nullable=False, index=True)
+    display_name = Column(String, nullable=True)
+    avatar_path = Column(String, nullable=True)
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
-
-
-    twitter_id = Column(
-        String,
-        nullable=False
-    )
-
-
-    username = Column(
-        String,
-        nullable=False
-    )
-
-
-    display_name = Column(
-        String,
-        nullable=True
-    )
-
-
-    avatar_path = Column(
-        String,
-        nullable=True
-    )
-
-
-    archives = relationship(
-        "Archive",
-        back_populates="user"
-    )
+    archives = relationship("Archive", back_populates="user")
 
 
 class Archive(Base):
-
     __tablename__ = "archives"
 
+    id = Column(Integer, primary_key=True, index=True)
+    url = Column(String, nullable=False, unique=True, index=True)
+    tweet_id = Column(String, nullable=True, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    content = Column(Text, nullable=False, default="")
+    tweet_created_at = Column(UTCDateTime, nullable=True, index=True)
+    saved_at = Column(UTCDateTime, nullable=False, default=utcnow)
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
-
-
-    url = Column(
-        String,
-        unique=True
-    )
-
-
-    user_id = Column(
-        Integer,
-        ForeignKey("users.id"),
-        nullable=False
-    )
-
-
-    user = relationship(
-        "User",
-        back_populates="archives"
-    )
-
-    content = Column(
-        Text
-    )
-
-
-    tweet_created_at = Column(
-    DateTime,
-    nullable=True
-)
-
-
-    saved_at = Column(
-        DateTime,
-        default=datetime.utcnow
-    )
-
-
+    user = relationship("User", back_populates="archives")
     media = relationship(
         "Media",
-        back_populates="archive"
+        back_populates="archive",
+        order_by="Media.id",
+        cascade="all, delete-orphan",
     )
-
+    archive_tags = relationship(
+        "ArchiveTag",
+        back_populates="archive",
+        cascade="all, delete-orphan",
+    )
+    tags = relationship(
+        "Tag",
+        secondary="archive_tags",
+        viewonly=True,
+        order_by="Tag.name",
+    )
+    comments = relationship(
+        "Comment",
+        back_populates="archive",
+        order_by="Comment.created_at",
+        cascade="all, delete-orphan",
+    )
 
 
 class Media(Base):
-
     __tablename__ = "media"
 
-
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
-
-
+    id = Column(Integer, primary_key=True, index=True)
     archive_id = Column(
         Integer,
-        ForeignKey("archives.id")
+        ForeignKey("archives.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
+    filename = Column(String, nullable=False)
+    file_path = Column(String, nullable=False)
+    thumbnail_path = Column(String, nullable=True)
+    media_type = Column(String, nullable=False, default="image")
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    size = Column(Integer, nullable=True)
+    spoiler = Column(Boolean, nullable=False, default=True)
 
-
-    filename = Column(
-        String
-    )
-
-
-    file_path = Column(
-        String
-    )
-
-
-    thumbnail_path = Column(
-        String,
-        nullable=True
-    )
-
-
-    media_type = Column(
-        String
-    )
-
-
-    size = Column(
-        Integer
-    )
-
-
-    spoiler = Column(
-        Boolean,
-        default=True
-    )
-
-
-    archive = relationship(
-        "Archive",
-        back_populates="media"
-    )
+    archive = relationship("Archive", back_populates="media")
 
 
 class Tag(Base):
-
     __tablename__ = "tags"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
-
-    name = Column(
-        String,
-        unique=True,
-        nullable=False
-    )
-
-    created_at = Column(
-        DateTime(timezone=True),
-        server_default=func.now()
-    )
-
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, unique=True, nullable=False, index=True)
+    created_at = Column(UTCDateTime, nullable=False, default=utcnow)
 
 
 class ArchiveTag(Base):
-
     __tablename__ = "archive_tags"
-
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
+    __table_args__ = (
+        UniqueConstraint("archive_id", "tag_id", name="uq_archive_tag"),
     )
 
+    id = Column(Integer, primary_key=True, index=True)
     archive_id = Column(
         Integer,
-        ForeignKey("archives.id"),
-        nullable=False
+        ForeignKey("archives.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
-
     tag_id = Column(
         Integer,
-        ForeignKey("tags.id"),
-        nullable=False
+        ForeignKey("tags.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
+    created_at = Column(UTCDateTime, nullable=False, default=utcnow)
 
-    created_at = Column(
-        DateTime(timezone=True),
-        server_default=func.now()
-    )
-
+    archive = relationship("Archive", back_populates="archive_tags")
+    tag = relationship("Tag")
 
 
 class Comment(Base):
-
     __tablename__ = "comments"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
-
+    id = Column(Integer, primary_key=True, index=True)
     archive_id = Column(
         Integer,
-        ForeignKey("archives.id"),
-        nullable=False
+        ForeignKey("archives.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
+    content = Column(Text, nullable=False)
+    created_at = Column(UTCDateTime, nullable=False, default=utcnow)
+    updated_at = Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
-    content = Column(
-        String,
-        nullable=False
-    )
-
-    created_at = Column(
-        DateTime(timezone=True),
-        server_default=func.now()
-    )
-
-    updated_at = Column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now()
-    )
+    archive = relationship("Archive", back_populates="comments")
