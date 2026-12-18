@@ -4,7 +4,9 @@ import type {
   ArchiveCreatePayload,
   ArchiveImportPayload,
   ArchiveUpdatePayload,
+  BackupRestoreResult,
   CommentItem,
+  GalleryMediaItem,
   Media,
   SearchFilters,
   StorageAudit,
@@ -22,6 +24,7 @@ export async function getTimelinePage(params?: {
   author?: string;
   user_id?: number;
   tag?: string;
+  favorite_only?: boolean;
   limit?: number;
   offset?: number;
 }): Promise<{ items: Archive[]; total: number }> {
@@ -36,11 +39,38 @@ export async function getTimeline(params?: {
   author?: string;
   user_id?: number;
   tag?: string;
+  favorite_only?: boolean;
   limit?: number;
   offset?: number;
 }): Promise<Archive[]> {
   const { items } = await getTimelinePage(params);
   return items;
+}
+
+export async function getGalleryPage(params?: {
+  media_type?: "" | "image" | "video";
+  author?: string;
+  user_id?: number;
+  tag?: string;
+  favorite_only?: boolean;
+  limit?: number;
+  offset?: number;
+}): Promise<{ items: GalleryMediaItem[]; total: number }> {
+  const cleanParams: Record<string, string | number | boolean> = {};
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "" && v !== false) {
+        cleanParams[k] = v;
+      }
+    }
+  }
+  const res = await client.get<GalleryMediaItem[]>("/gallery", {
+    params: cleanParams,
+  });
+  const rawTotal = res.headers["x-total-count"];
+  const parsedTotal = rawTotal !== undefined ? Number(rawTotal) : NaN;
+  const total = Number.isFinite(parsedTotal) ? parsedTotal : res.data.length;
+  return { items: res.data, total };
 }
 
 export async function getArchive(id: number): Promise<Archive> {
@@ -68,6 +98,16 @@ export async function importArchive(payload: ArchiveImportPayload): Promise<Arch
 
 export async function previewTweetUrl(url: string): Promise<TweetPreviewResponse> {
   const res = await client.post<TweetPreviewResponse>("/import/preview", { url });
+  return res.data;
+}
+
+export async function importFromUrl(payload: {
+  url: string;
+  tags?: string[];
+  comments?: string[];
+  spoiler?: boolean;
+}): Promise<Archive> {
+  const res = await client.post<Archive>("/import/from-url", payload);
   return res.data;
 }
 
@@ -231,5 +271,14 @@ export async function auditStorage(): Promise<StorageAudit> {
 
 export async function cleanupStorageOrphans(): Promise<StorageCleanupResult> {
   const res = await client.post<StorageCleanupResult>("/storage/cleanup-orphans");
+  return res.data;
+}
+
+export async function restoreBackupJson(file: File): Promise<BackupRestoreResult> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const res = await client.post<BackupRestoreResult>("/backup/restore", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
   return res.data;
 }

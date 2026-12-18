@@ -13,6 +13,7 @@ function filtersFromParams(params: URLSearchParams): SearchFilters {
     comment: params.get("comment") || "",
     media_type: (params.get("media_type") as SearchFilters["media_type"]) || "",
     has_media: (params.get("has_media") as SearchFilters["has_media"]) || "",
+    favorite_only: (params.get("favorite_only") as SearchFilters["favorite_only"]) || "",
     tweet_start: params.get("tweet_start") || "",
     tweet_end: params.get("tweet_end") || "",
     saved_start: params.get("saved_start") || "",
@@ -123,6 +124,7 @@ export default function Search() {
       comment: "",
       media_type: "",
       has_media: "",
+      favorite_only: "",
       tweet_start: "",
       tweet_end: "",
       saved_start: "",
@@ -147,7 +149,7 @@ export default function Search() {
                 id="search-keyword"
                 className="input"
                 type="text"
-                placeholder="Search tweet text..."
+                placeholder="Search tweet text (space-separated keywords)..."
                 value={filters.keyword || ""}
                 onChange={(e) =>
                   updateFilters((f) => ({ ...f, keyword: e.target.value }))
@@ -304,6 +306,26 @@ export default function Search() {
                 }
               />
             </div>
+
+            <div>
+              <label className="field-label" htmlFor="search-favorite-only">
+                Favorites
+              </label>
+              <select
+                id="search-favorite-only"
+                className="select"
+                value={filters.favorite_only || ""}
+                onChange={(e) =>
+                  updateFilters((f) => ({
+                    ...f,
+                    favorite_only: e.target.value as SearchFilters["favorite_only"],
+                  }))
+                }
+              >
+                <option value="">All archives</option>
+                <option value="true">Favorites only (★)</option>
+              </select>
+            </div>
           </div>
 
           <div
@@ -350,7 +372,28 @@ export default function Search() {
           No archives match your current search criteria.
         </div>
       ) : (
-        results.map((item) => <TweetCard key={item.id} tweet={item} />)
+        results.map((item) => {
+          const activeKeyword = searchParams.get("keyword") || "";
+          const terms = activeKeyword
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          return (
+            <TweetCard
+              key={item.id}
+              tweet={item}
+              highlightTerms={terms}
+              onUpdated={(updated) =>
+                setSearchState((prev) => ({
+                  ...prev,
+                  results: prev.results.map((r) =>
+                    r.id === updated.id ? updated : r
+                  ),
+                }))
+              }
+            />
+          );
+        })
       )}
     </div>
   );

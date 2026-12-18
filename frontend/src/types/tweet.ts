@@ -63,6 +63,8 @@ export interface ArchiveUpdatePayload {
   content?: string;
   tweet_created_at?: string | null;
   clear_tweet_created_at?: boolean;
+  is_favorite?: boolean;
+  is_pinned?: boolean;
 }
 
 export interface Archive {
@@ -73,6 +75,8 @@ export interface Archive {
   content: string;
   tweet_created_at: string | null;
   saved_at: string;
+  is_favorite: boolean;
+  is_pinned: boolean;
   media: Media[];
   tags?: Tag[];
 }
@@ -132,10 +136,41 @@ export interface SearchFilters {
   comment?: string;
   media_type?: "" | "image" | "video";
   has_media?: "" | "true" | "false";
+  favorite_only?: "" | "true";
   tweet_start?: string;
   tweet_end?: string;
   saved_start?: string;
   saved_end?: string;
+}
+
+export interface GalleryMediaItem {
+  id: number;
+  archive_id: number;
+  filename: string;
+  file_path: string;
+  thumbnail_path?: string | null;
+  media_type: "image" | "video" | string;
+  width?: number | null;
+  height?: number | null;
+  size?: number | null;
+  sha256?: string | null;
+  spoiler: boolean;
+  tweet_created_at: string | null;
+  saved_at: string;
+  archive_content: string;
+  is_favorite: boolean;
+  user: User;
+}
+
+export interface BackupRestoreResult {
+  users_created: number;
+  users_reused: number;
+  archives_created: number;
+  archives_skipped: number;
+  tags_created: number;
+  comments_created: number;
+  media_records_created: number;
+  errors: string[];
 }
 
 export interface StorageOrphanFile {

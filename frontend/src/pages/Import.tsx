@@ -6,6 +6,7 @@ import {
   createArchive,
   createComment,
   importArchive,
+  importFromUrl,
   listUsers,
   previewTweetUrl,
   uploadMedia,
@@ -38,6 +39,13 @@ const SAMPLE_JSON = JSON.stringify(
 
 interface SelectablePreviewMedia extends PreviewMediaItem {
   selected: boolean;
+}
+
+interface BatchQueueItem {
+  url: string;
+  status: "queued" | "running" | "saved" | "duplicate" | "failed";
+  archiveId?: number;
+  error?: string;
 }
 
 function PreviewAvatar({
@@ -84,8 +92,15 @@ function PreviewAvatar({
 
 export default function ImportPage() {
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"url" | "manual" | "json">("url");
+  const [mode, setMode] = useState<"url" | "batch" | "manual" | "json">("url");
   const [users, setUsers] = useState<User[]>([]);
+
+  // Batch URL import fields
+  const [batchUrlsText, setBatchUrlsText] = useState("");
+  const [batchTags, setBatchTags] = useState("");
+  const [batchSpoiler, setBatchSpoiler] = useState(true);
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
 
   // URL import fields
   const [sourceUrl, setSourceUrl] = useState("");
@@ -242,6 +257,94 @@ export default function ImportPage() {
     setPreviewMedia((prev) => prev.map((item) => ({ ...item, spoiler })));
   }
 
+  async function runBatchQueue(queue: BatchQueueItem[], indicesToRun: number[]) {
+    if (indicesToRun.length === 0) return;
+    setBatchRunning(true);
+    setError(null);
+
+    const tagList = batchTags
+      .split(",")
+      .map((t) => t.trim().replace(/^#+/, ""))
+      .filter(Boolean);
+
+    const working = queue.map((item, idx) =>
+      indicesToRun.includes(idx)
+        ? { ...item, status: "queued" as const, error: undefined }
+        : item
+    );
+    setBatchItems([...working]);
+
+    for (const idx of indicesToRun) {
+      working[idx] = { ...working[idx], status: "running", error: undefined };
+      setBatchItems([...working]);
+      try {
+        const created = await importFromUrl({
+          url: working[idx].url,
+          tags: tagList,
+          spoiler: batchSpoiler,
+        });
+        working[idx] = {
+          ...working[idx],
+          status: "saved",
+          archiveId: created.id,
+        };
+      } catch (err) {
+        if (axios.isAxiosError(err) && err.response?.status === 409) {
+          const detail = err.response.data?.detail;
+          const existingId =
+            detail && typeof detail === "object" && "existing_archive_id" in detail
+              ? Number(detail.existing_archive_id)
+              : undefined;
+          working[idx] = {
+            ...working[idx],
+            status: "duplicate",
+            archiveId: existingId,
+            error: "Already archived",
+          };
+        } else {
+          working[idx] = {
+            ...working[idx],
+            status: "failed",
+            error: extractErrorMessage(err, "Import failed"),
+          };
+        }
+      }
+      setBatchItems([...working]);
+    }
+
+    setBatchRunning(false);
+  }
+
+  async function handleStartBatchImport(e: React.FormEvent) {
+    e.preventDefault();
+    if (batchRunning) return;
+    const rawLines = batchUrlsText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const uniqueUrls = Array.from(new Set(rawLines));
+    if (uniqueUrls.length === 0) {
+      setError("Please paste at least one X / Twitter post URL.");
+      return;
+    }
+    const queue: BatchQueueItem[] = uniqueUrls.map((u) => ({
+      url: u,
+      status: "queued",
+    }));
+    await runBatchQueue(
+      queue,
+      queue.map((_, i) => i)
+    );
+  }
+
+  async function handleRetryFailedBatch() {
+    if (batchRunning) return;
+    const failedIndices = batchItems
+      .map((item, idx) => (item.status === "failed" ? idx : -1))
+      .filter((idx) => idx >= 0);
+    await runBatchQueue(batchItems, failedIndices);
+  }
+
   async function handleManualSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -375,6 +478,16 @@ export default function ImportPage() {
           }}
         >
           URL Import
+        </button>
+        <button
+          type="button"
+          className={`tab-btn${mode === "batch" ? " active" : ""}`}
+          onClick={() => {
+            setMode("batch");
+            setError(null);
+          }}
+        >
+          Batch URLs
         </button>
         <button
           type="button"
@@ -763,6 +876,210 @@ export default function ImportPage() {
             </section>
           )}
         </div>
+      ) : mode === "batch" ? (
+        <section className="card">
+          <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>
+            Batch URL Import Queue
+          </h2>
+          <p
+            style={{
+              fontSize: 13,
+              color: "var(--text-secondary)",
+              margin: "0 0 14px",
+            }}
+          >
+            Paste multiple public X / Twitter post URLs (one per line). Each
+            tweet will be parsed, deduplicated, and archived locally with live
+            progress.
+          </p>
+
+          <form onSubmit={handleStartBatchImport}>
+            <div style={{ marginBottom: 12 }}>
+              <label className="field-label" htmlFor="batch-urls">
+                Post URLs (one per line)
+              </label>
+              <textarea
+                id="batch-urls"
+                className="textarea"
+                style={{
+                  minHeight: 150,
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 13,
+                }}
+                placeholder={
+                  "https://x.com/user1/status/1234567890\nhttps://x.com/user2/status/9876543210"
+                }
+                value={batchUrlsText}
+                onChange={(e) => setBatchUrlsText(e.target.value)}
+                disabled={batchRunning}
+              />
+            </div>
+
+            <div className="form-grid" style={{ marginBottom: 14 }}>
+              <div>
+                <label className="field-label" htmlFor="batch-tags">
+                  Shared Tags (comma-separated, optional)
+                </label>
+                <input
+                  id="batch-tags"
+                  className="input"
+                  type="text"
+                  placeholder="Bookmarks, Batch"
+                  value={batchTags}
+                  onChange={(e) => setBatchTags(e.target.value)}
+                  disabled={batchRunning}
+                />
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingTop: 22,
+                }}
+              >
+                <input
+                  id="batch-spoiler"
+                  type="checkbox"
+                  checked={batchSpoiler}
+                  onChange={(e) => setBatchSpoiler(e.target.checked)}
+                  disabled={batchRunning}
+                />
+                <label htmlFor="batch-spoiler" style={{ fontSize: 14 }}>
+                  Blur media by default (Spoiler)
+                </label>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              {batchItems.some((i) => i.status === "failed") && !batchRunning && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleRetryFailedBatch()}
+                >
+                  Retry Failed (
+                  {batchItems.filter((i) => i.status === "failed").length})
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={batchRunning || !batchUrlsText.trim()}
+              >
+                {batchRunning ? "Importing Queue..." : "Start Batch Import"}
+              </button>
+            </div>
+          </form>
+
+          {batchItems.length > 0 && (() => {
+            const doneCount = batchItems.filter(
+              (i) => i.status !== "queued" && i.status !== "running"
+            ).length;
+            const savedCount = batchItems.filter((i) => i.status === "saved").length;
+            const dupCount = batchItems.filter((i) => i.status === "duplicate").length;
+            const failCount = batchItems.filter((i) => i.status === "failed").length;
+            const pct = Math.round((doneCount / batchItems.length) * 100);
+
+            return (
+              <div style={{ marginTop: 18 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 13,
+                    marginBottom: 6,
+                    color: "var(--text-secondary)",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <span>
+                    Progress: {doneCount} / {batchItems.length} ({pct}%)
+                  </span>
+                  <span>
+                    Saved: {savedCount} · Skipped: {dupCount} · Failed:{" "}
+                    {failCount}
+                  </span>
+                </div>
+                <div className="progress-track" style={{ marginBottom: 12 }}>
+                  <div className="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {batchItems.map((item, idx) => (
+                    <div
+                      key={`${item.url}-${idx}`}
+                      className={
+                        item.status === "saved"
+                          ? "success-banner"
+                          : item.status === "failed"
+                          ? "error-banner"
+                          : item.status === "duplicate"
+                          ? "warning-banner"
+                          : "comment-item"
+                      }
+                      style={{
+                        margin: 0,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                        fontSize: 13,
+                      }}
+                    >
+                      <span
+                        style={{
+                          wordBreak: "break-all",
+                          flex: "1 1 220px",
+                        }}
+                      >
+                        <strong>
+                          {item.status === "queued"
+                            ? "Queued"
+                            : item.status === "running"
+                            ? "Importing..."
+                            : item.status === "saved"
+                            ? "Saved"
+                            : item.status === "duplicate"
+                            ? "Already archived"
+                            : "Failed"}
+                          :
+                        </strong>{" "}
+                        {item.url}
+                        {item.status === "failed" && item.error
+                          ? ` — ${item.error}`
+                          : ""}
+                      </span>
+                      {item.archiveId && (
+                        <Link
+                          to={`/archives/${item.archiveId}`}
+                          style={{
+                            fontWeight: 700,
+                            color: "inherit",
+                            textDecoration: "underline",
+                            flexShrink: 0,
+                          }}
+                        >
+                          Open #{item.archiveId}
+                        </Link>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+        </section>
       ) : mode === "manual" ? (
         <section className="card">
           <h2 style={{ margin: "0 0 14px", fontSize: 18 }}>

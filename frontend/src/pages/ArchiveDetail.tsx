@@ -20,6 +20,7 @@ import {
 import { extractErrorMessage } from "../api/client";
 import Avatar from "../components/Avatar";
 import MediaGrid from "../components/MediaGrid";
+import TweetContent from "../components/TweetContent";
 import type { Archive, CommentItem, Tag, UserProfileHistoryItem } from "../types/tweet";
 import { formatDateTimeFull } from "../utils/date";
 import { formatBytes, isVideoMedia, MAX_MEDIA_PER_ARCHIVE } from "../utils/media";
@@ -319,6 +320,18 @@ export default function ArchiveDetail() {
     }
   }
 
+  async function handleToggleFlag(field: "is_favorite" | "is_pinned") {
+    if (!archive) return;
+    try {
+      const updated = await updateArchive(archive.id, {
+        [field]: !archive[field],
+      });
+      setArchive(updated);
+    } catch (err) {
+      setArchiveError(extractErrorMessage(err, "Failed to update archive"));
+    }
+  }
+
   async function handleDeleteArchive() {
     if (
       !archive ||
@@ -360,7 +373,7 @@ export default function ArchiveDetail() {
     return (
       <div className="status-box">
         <div style={{ fontWeight: 700, marginBottom: 8, color: "var(--text)" }}>
-          Archive 不存在
+          Archive not found
         </div>
         <div style={{ marginBottom: 16 }}>
           Archive #{archiveId} could not be found or may have been deleted.
@@ -412,6 +425,20 @@ export default function ArchiveDetail() {
         </Link>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`btn btn-sm${archive.is_favorite ? " btn-primary" : ""}`}
+            onClick={() => void handleToggleFlag("is_favorite")}
+          >
+            {archive.is_favorite ? "★ Favorited" : "☆ Favorite"}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm${archive.is_pinned ? " btn-primary" : ""}`}
+            onClick={() => void handleToggleFlag("is_pinned")}
+          >
+            {archive.is_pinned ? "◆ Pinned" : "◇ Pin"}
+          </button>
           {userHistory.length > 1 && (
             <button
               type="button"
@@ -539,9 +566,10 @@ export default function ArchiveDetail() {
           </form>
         ) : (
           archive.content && (
-            <p className="tweet-content" style={{ fontSize: 16 }}>
-              {archive.content}
-            </p>
+            <TweetContent
+              text={archive.content}
+              style={{ fontSize: 16 }}
+            />
           )
         )}
 

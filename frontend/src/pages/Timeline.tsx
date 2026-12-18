@@ -14,9 +14,10 @@ export default function Timeline() {
   const userIdFilter =
     userIdRaw && /^\d+$/.test(userIdRaw) ? Number(userIdRaw) : undefined;
   const tagFilter = searchParams.get("tag") || "";
+  const favoriteOnly = searchParams.get("favorite") === "true";
 
   const [reloadTick, setReloadTick] = useState(0);
-  const requestKey = `${authorFilter}|${userIdFilter ?? ""}|${tagFilter}|${reloadTick}`;
+  const requestKey = `${authorFilter}|${userIdFilter ?? ""}|${tagFilter}|${favoriteOnly}|${reloadTick}`;
 
   const [state, setState] = useState<{
     key: string;
@@ -38,6 +39,7 @@ export default function Timeline() {
       user_id: userIdFilter,
       author: userIdFilter ? undefined : authorFilter || undefined,
       tag: tagFilter || undefined,
+      favorite_only: favoriteOnly || undefined,
       limit: PAGE_SIZE,
       offset: 0,
     })
@@ -59,12 +61,44 @@ export default function Timeline() {
     return () => {
       active = false;
     };
-  }, [authorFilter, userIdFilter, tagFilter, requestKey]);
+  }, [authorFilter, userIdFilter, tagFilter, favoriteOnly, requestKey]);
 
   const loading = state.key !== requestKey;
   const { tweets, total, error } = state;
-  const hasFilter = Boolean(authorFilter || userIdFilter || tagFilter);
+  const hasFilter = Boolean(authorFilter || userIdFilter || tagFilter || favoriteOnly);
   const hasMore = !loading && tweets.length < total;
+
+  function toggleFavoritesOnly(nextFav: boolean) {
+    const next = new URLSearchParams(searchParams);
+    if (nextFav) next.set("favorite", "true");
+    else next.delete("favorite");
+    setSearchParams(next);
+  }
+
+  function handleArchiveUpdated(updated: Archive) {
+    setState((prev) => {
+      let nextTweets = prev.tweets.map((t) =>
+        t.id === updated.id ? updated : t
+      );
+      if (favoriteOnly && !updated.is_favorite) {
+        nextTweets = nextTweets.filter((t) => t.id !== updated.id);
+        return {
+          ...prev,
+          tweets: nextTweets,
+          total: Math.max(0, prev.total - 1),
+        };
+      }
+      // Keep pinned items ordered first locally
+      nextTweets.sort((a, b) => {
+        if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
+        const ta = a.tweet_created_at ? Date.parse(a.tweet_created_at) : -Infinity;
+        const tb = b.tweet_created_at ? Date.parse(b.tweet_created_at) : -Infinity;
+        if (ta !== tb) return tb - ta;
+        return b.id - a.id;
+      });
+      return { ...prev, tweets: nextTweets };
+    });
+  }
 
   async function handleLoadMore() {
     if (loadingMore || !hasMore) return;
@@ -76,6 +110,7 @@ export default function Timeline() {
         user_id: userIdFilter,
         author: userIdFilter ? undefined : authorFilter || undefined,
         tag: tagFilter || undefined,
+        favorite_only: favoriteOnly || undefined,
         limit: PAGE_SIZE,
         offset: tweets.length,
       });
@@ -101,7 +136,45 @@ export default function Timeline() {
 
   return (
     <div>
-      {hasFilter && (
+      {/* Quick All / Favorites Switch */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          marginBottom: 12,
+          flexWrap: "wrap",
+        }}
+      >
+        <div className="tab-row" style={{ marginBottom: 0 }}>
+          <button
+            type="button"
+            className={`tab-btn${!favoriteOnly ? " active" : ""}`}
+            style={{ padding: "5px 14px", fontSize: 13 }}
+            onClick={() => toggleFavoritesOnly(false)}
+          >
+            All Posts
+          </button>
+          <button
+            type="button"
+            className={`tab-btn${favoriteOnly ? " active" : ""}`}
+            style={{ padding: "5px 14px", fontSize: 13 }}
+            onClick={() => toggleFavoritesOnly(true)}
+          >
+            ★ Favorites
+          </button>
+        </div>
+
+        {!loading && total > 0 && (
+          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            Showing {tweets.length} of {total}{" "}
+            {total === 1 ? "archive" : "archives"}
+          </span>
+        )}
+      </div>
+
+      {(authorFilter || userIdFilter || tagFilter) && (
         <div
           className="card"
           style={{
@@ -190,26 +263,12 @@ export default function Timeline() {
         </div>
       ) : (
         <>
-          {total > 0 && (
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--text-secondary)",
-                marginBottom: 10,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <span>
-                Showing {tweets.length} of {total}{" "}
-                {total === 1 ? "archive" : "archives"}
-              </span>
-            </div>
-          )}
-
           {tweets.map((tweet) => (
-            <TweetCard key={tweet.id} tweet={tweet} />
+            <TweetCard
+              key={tweet.id}
+              tweet={tweet}
+              onUpdated={handleArchiveUpdated}
+            />
           ))}
 
           {loadMoreError && (

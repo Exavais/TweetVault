@@ -26,6 +26,14 @@ export default function Layout({ children }: LayoutProps) {
               Timeline
             </NavLink>
             <NavLink
+              to="/gallery"
+              className={({ isActive }) =>
+                `app-nav-link${isActive ? " active" : ""}`
+              }
+            >
+              Gallery
+            </NavLink>
+            <NavLink
               to="/search"
               className={({ isActive }) =>
                 `app-nav-link${isActive ? " active" : ""}`

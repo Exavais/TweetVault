@@ -1,7 +1,13 @@
 import type { Media } from "../types/tweet";
 
+const defaultApiBase =
+  import.meta.env.DEV ||
+  (typeof window !== "undefined" && window.location.port === "4173")
+    ? "http://127.0.0.1:8000"
+    : "";
+
 export const API_BASE_URL: string = (
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+  import.meta.env.VITE_API_BASE_URL ?? defaultApiBase
 ).replace(/\/+$/, "");
 
 export const MAX_MEDIA_PER_ARCHIVE = 20;

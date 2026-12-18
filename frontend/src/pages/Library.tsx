@@ -9,12 +9,14 @@ import {
   listTagStats,
   listUserStats,
   renameTag,
+  restoreBackupJson,
   updateUser,
   uploadUserAvatar,
 } from "../api/archives";
 import { extractErrorMessage } from "../api/client";
 import Avatar from "../components/Avatar";
 import type {
+  BackupRestoreResult,
   StorageAudit,
   StorageCleanupResult,
   TagStats,
@@ -55,6 +57,9 @@ export default function Library() {
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupResult, setCleanupResult] =
     useState<StorageCleanupResult | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreResult, setRestoreResult] =
+    useState<BackupRestoreResult | null>(null);
 
   async function refreshLibrary() {
     setError(null);
@@ -230,6 +235,24 @@ export default function Library() {
       setError(extractErrorMessage(err, "Failed to clean up orphan files"));
     } finally {
       setCleanupBusy(false);
+    }
+  }
+
+  async function handleRestoreBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || restoreBusy) return;
+    setRestoreBusy(true);
+    setError(null);
+    setRestoreResult(null);
+    try {
+      const res = await restoreBackupJson(file);
+      setRestoreResult(res);
+      await refreshLibrary();
+    } catch (err) {
+      setError(extractErrorMessage(err, "Failed to restore backup"));
+    } finally {
+      setRestoreBusy(false);
+      e.target.value = "";
     }
   }
 
@@ -675,14 +698,45 @@ export default function Library() {
               identity history, tags, personal notes (including edit history),
               and media metadata with SHA-256 hashes.
             </p>
-            <a
-              href={getExportJsonUrl()}
-              download
-              className="btn btn-primary"
-              style={{ textDecoration: "none" }}
-            >
-              Download JSON Backup
-            </a>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <a
+                href={getExportJsonUrl()}
+                download
+                className="btn btn-primary"
+                style={{ textDecoration: "none" }}
+              >
+                Download JSON Backup
+              </a>
+              <label
+                className="btn"
+                style={{ cursor: restoreBusy ? "wait" : "pointer" }}
+              >
+                {restoreBusy ? "Restoring..." : "Restore from JSON Backup"}
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  disabled={restoreBusy}
+                  onChange={(e) => void handleRestoreBackup(e)}
+                  style={{ display: "none" }}
+                />
+              </label>
+            </div>
+
+            {restoreResult && (
+              <div className="success-banner" style={{ marginTop: 14, marginBottom: 0 }}>
+                Restore complete: {restoreResult.archives_created} archives added (
+                {restoreResult.archives_skipped} duplicates skipped),{" "}
+                {restoreResult.users_created} new authors,{" "}
+                {restoreResult.tags_created} new tags,{" "}
+                {restoreResult.media_records_created} media records,{" "}
+                {restoreResult.comments_created} personal notes.
+                {restoreResult.errors.length > 0 && (
+                  <div style={{ marginTop: 6, fontSize: 12 }}>
+                    Warnings: {restoreResult.errors.join("; ")}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="card section-card">

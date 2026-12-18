@@ -1052,3 +1052,140 @@ select {
   cursor: pointer;
   font-weight: 600;
 }
+
+/* ---- Rich Tweet Content, Highlights, Favorite/Pin & Gallery ---- */
+
+.tweet-inline-link {
+  color: var(--accent);
+  word-break: break-all;
+}
+
+.tweet-inline-entity {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  display: inline;
+}
+
+.tweet-inline-entity:hover {
+  text-decoration: underline;
+}
+
+.search-highlight {
+  background: rgba(250, 204, 21, 0.38);
+  color: inherit;
+  border-radius: 4px;
+  padding: 0 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .search-highlight {
+    background: rgba(250, 204, 21, 0.28);
+  }
+}
+
+.tweet-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.icon-toggle-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 999px;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.icon-toggle-btn:hover {
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.icon-toggle-btn.fav-active {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.icon-toggle-btn.pin-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pinned-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 680px) {
+  .gallery-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.gallery-tile {
+  position: relative;
+  border-radius: var(--radius-media);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+}
+
+.gallery-tile-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  background: #0d1117;
+  overflow: hidden;
+}
+
+.gallery-tile-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+
+.progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
