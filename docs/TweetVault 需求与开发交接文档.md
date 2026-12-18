@@ -727,17 +727,18 @@ Timeline / Detail 的 Archive 响应应包含嵌套 User 和 Media：
 
 | 模块 | 实现内容 | 当前状态 |
 |---|---|---|
-| User 模型与去重 | `twitter_id UNIQUE`、`get_or_create_user` 事务内去重、保留已有头像 | 已完成并测试通过 |
-| User 头像本地化 | `storage/avatars`、上传替换清理旧文件、前端本地头像 + 首字母 fallback | 已完成并测试通过 |
-| Archive / 迁移 | `tweet_id UNIQUE`、`UTCDateTime`、SQLite 自动备份与无损迁移 | 已完成并测试通过 |
-| Timeline | 按 `tweet_created_at DESC`（NULL 在后）排序、800px 容器、按作者/标签筛选 | 已完成并测试通过 |
-| Archive Detail | 800px 容器、Post/Saved time、独立错误处理、Tag/Comment/Media 完整管理 | 已完成并测试通过 |
-| 媒体预览与布局 | 单图自然比例 + 多图横向 Carousel（新规范）、Spoiler 模糊/揭示/Hide | 已完成并测试通过 |
+| User 模型与去重 | `twitter_id UNIQUE`、`get_or_create_user`、智能头像去重更新与 `user_profile_history` 曾用名/头像关联 | 已完成并测试通过 |
+| User 头像本地化 | `storage/avatars`、上传/自动下载并保留历史头像、前端本地头像 + 首字母 fallback | 已完成并测试通过 |
+| Archive / 迁移 | `tweet_id UNIQUE`、`UTCDateTime`、`media.sha256`、`comment_history`、SQLite 自动备份与无损迁移 | 已完成并测试通过 |
+| Timeline | 按 `tweet_created_at DESC`（NULL 在后）排序、800px 容器、分页加载（`X-Total-Count`）、按作者/历史名/标签筛选 | 已完成并测试通过 |
+| Archive Detail | 800px 容器、Post/Saved time、Archive 编辑、Tag/Comment（含修改历史）/Media 管理、作者历史身份面板 | 已完成并测试通过 |
+| Library 整理与维护 | `/library` 作者/标签统计管理、JSON 全量备份导出、本地存储巡检与安全孤儿文件清理 | 已完成并测试通过 |
+| 媒体预览与布局 | 单图自然比例 + 多图（最多 20）横向 Carousel（新规范）、Spoiler 模糊/揭示/Hide | 已完成并测试通过 |
 | 统一 MediaViewer | Portal 全屏查看器、ImageViewer 滚轮/按钮缩放与 Pointer Capture 拖动、VideoViewer 原生控件 | 已完成并测试通过 |
 | 视频上传与缩略图 | 魔数 + MIME 校验、本地保存、FFmpeg 自动抽帧落盘与无封面 fallback | 已完成并测试通过 |
-| Search | 多条件检索（关键词、作者、标签、备注、媒体类型、有无媒体、发布/归档时间范围） | 已完成并测试通过 |
-| Import | URL 一键解析预览（FxTwitter + Syndication 降级、选择性保存媒体与 Spoiler、预览代理）+ 手动表单 + 结构化 JSON 批量导入 | 已完成并测试通过 |
-| 浏览器扩展一键收藏 | Chrome/Edge 扩展直接抓取登录态/敏感推文 | Phase 2B 待开发 |
+| Search | 多条件检索（关键词、当前/历史作者名与昵称、标签、备注、媒体类型、有无媒体、发布/归档时间范围） | 已完成并测试通过 |
+| Import | URL 一键解析预览（IPv4 优先连接池 + 并发下载 + 预览代理）+ 手动表单 + 结构化 JSON 批量导入 | 已完成并测试通过 |
+| 浏览器扩展一键收藏 | `extension/` Manifest V3（Chrome/Edge），被动只读捕获公开推文与已关注锁推的图文/视频，零 Cookie 读取 | 已完成并测试通过 |
 
 ---
 
