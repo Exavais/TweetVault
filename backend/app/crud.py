@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -43,6 +43,52 @@ def _normalize_dt(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _fts_available(db: Session) -> bool:
+    bind = db.get_bind()
+    if bind is None or not bind.dialect.name.startswith("sqlite"):
+        return False
+    row = db.execute(
+        text(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives_fts'"
+        )
+    ).first()
+    return row is not None
+
+
+def _ensure_fts_in_tx(db: Session) -> bool:
+    bind = db.get_bind()
+    if bind is None or not bind.dialect.name.startswith("sqlite"):
+        return False
+    if _fts_available(db):
+        return True
+    try:
+        db.execute(
+            text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS archives_fts "
+                "USING fts5(archive_id UNINDEXED, content, tokenize='trigram')"
+            )
+        )
+        return True
+    except Exception:
+        return False
+
+
+def sync_archive_fts_in_tx(db: Session, archive_id: int, content: str) -> None:
+    if not _ensure_fts_in_tx(db):
+        return
+    db.execute(text("DELETE FROM archives_fts WHERE archive_id = :aid"), {"aid": archive_id})
+    db.execute(
+        text("INSERT INTO archives_fts (archive_id, content) VALUES (:aid, :content)"),
+        {"aid": archive_id, "content": content or ""},
+    )
+
+
+def delete_archive_fts_in_tx(db: Session, archive_id: int) -> None:
+    if not _fts_available(db):
+        return
+    db.execute(text("DELETE FROM archives_fts WHERE archive_id = :aid"), {"aid": archive_id})
 
 
 def _archive_loader_options():
@@ -292,6 +338,8 @@ def create_archive_with_user(
     tag_names: list[str] | None = None,
     comment_texts: list[str] | None = None,
     media_records: list[dict] | None = None,
+    is_favorite: bool = False,
+    is_pinned: bool = False,
 ) -> Archive:
     resolved_tweet_id = tweet_id or extract_tweet_id(url)
     existing = find_existing_archive(db, url=url, tweet_id=resolved_tweet_id)
@@ -314,6 +362,8 @@ def create_archive_with_user(
             content=content,
             tweet_created_at=_normalize_dt(tweet_created_at),
             saved_at=utcnow(),
+            is_favorite=is_favorite,
+            is_pinned=is_pinned,
         )
         db.add(db_archive)
         db.flush()
@@ -344,6 +394,7 @@ def create_archive_with_user(
             if cleaned:
                 db.add(Comment(archive_id=db_archive.id, content=cleaned))
 
+        sync_archive_fts_in_tx(db, db_archive.id, db_archive.content)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -388,6 +439,8 @@ def update_archive(
     content: str | None = None,
     tweet_created_at: datetime | None = None,
     clear_tweet_created_at: bool = False,
+    is_favorite: bool | None = None,
+    is_pinned: bool | None = None,
 ) -> Archive | None:
     item = get_archive(db, archive_id)
     if item is None:
@@ -398,6 +451,12 @@ def update_archive(
         item.tweet_created_at = None
     elif tweet_created_at is not None:
         item.tweet_created_at = _normalize_dt(tweet_created_at)
+    if is_favorite is not None:
+        item.is_favorite = is_favorite
+    if is_pinned is not None:
+        item.is_pinned = is_pinned
+    if content is not None:
+        sync_archive_fts_in_tx(db, item.id, item.content)
     db.commit()
     return get_archive(db, archive_id)
 
@@ -414,6 +473,7 @@ def delete_archive(db: Session, archive_id: int) -> bool:
         if m.thumbnail_path:
             paths_to_remove.append(m.thumbnail_path)
 
+    delete_archive_fts_in_tx(db, archive_id)
     db.delete(item)
     db.commit()
 
@@ -653,6 +713,7 @@ def search_archives(
     comment: str | None = None,
     media_type: str | None = None,
     has_media: bool | None = None,
+    favorite_only: bool = False,
     tweet_start: datetime | None = None,
     tweet_end: datetime | None = None,
     saved_start: datetime | None = None,
@@ -662,6 +723,9 @@ def search_archives(
 
     if user_id is not None:
         query = query.filter(Archive.user_id == user_id)
+
+    if favorite_only:
+        query = query.filter(Archive.is_favorite.is_(True))
 
     if author and author.strip():
         needle = f"%{author.strip().lstrip('@')}%"
@@ -681,7 +745,31 @@ def search_archives(
         )
 
     if keyword and keyword.strip():
-        query = query.filter(Archive.content.ilike(f"%{keyword.strip()}%"))
+        tokens = [t for t in keyword.strip().split() if t]
+        fts_ok = _fts_available(db)
+        fts_tokens = [t for t in tokens if len(t) >= 3] if fts_ok else []
+        like_tokens = [t for t in tokens if len(t) < 3] if fts_ok else tokens
+
+        if fts_tokens:
+            fts_expr = " AND ".join(
+                '"' + tok.replace('"', '""') + '"' for tok in fts_tokens
+            )
+            try:
+                fts_rows = db.execute(
+                    text(
+                        "SELECT archive_id FROM archives_fts WHERE archives_fts MATCH :expr"
+                    ),
+                    {"expr": fts_expr},
+                ).fetchall()
+                matched_ids = [int(r[0]) for r in fts_rows]
+                if not matched_ids:
+                    return []
+                query = query.filter(Archive.id.in_(matched_ids))
+            except Exception:
+                like_tokens = tokens
+
+        for tok in like_tokens:
+            query = query.filter(Archive.content.ilike(f"%{tok}%"))
 
     if tweet_start is not None:
         query = query.filter(Archive.tweet_created_at >= _normalize_dt(tweet_start))
@@ -735,11 +823,15 @@ def _timeline_base_query(
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
+    favorite_only: bool = False,
 ):
     query = db.query(Archive)
 
     if user_id is not None:
         query = query.filter(Archive.user_id == user_id)
+
+    if favorite_only:
+        query = query.filter(Archive.is_favorite.is_(True))
 
     if author and author.strip():
         clean_author = author.strip().lstrip("@")
@@ -767,8 +859,15 @@ def count_timeline(
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
+    favorite_only: bool = False,
 ) -> int:
-    return _timeline_base_query(db, author=author, user_id=user_id, tag=tag).count()
+    return _timeline_base_query(
+        db,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
+    ).count()
 
 
 def get_timeline(
@@ -777,15 +876,21 @@ def get_timeline(
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
+    favorite_only: bool = False,
     limit: int = 100,
     offset: int = 0,
 ) -> list[Archive]:
     query = _timeline_base_query(
-        db, author=author, user_id=user_id, tag=tag
+        db,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
     ).options(*_archive_loader_options())
 
     return (
         query.order_by(
+            Archive.is_pinned.desc(),
             Archive.tweet_created_at.is_(None).asc(),
             Archive.tweet_created_at.desc(),
             Archive.saved_at.desc(),
@@ -795,6 +900,123 @@ def get_timeline(
         .limit(min(max(1, limit), 500))
         .all()
     )
+
+
+def _gallery_base_query(
+    db: Session,
+    *,
+    media_type: str | None = None,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+    favorite_only: bool = False,
+):
+    query = db.query(Media).join(Archive, Media.archive_id == Archive.id)
+
+    if media_type and media_type.strip().lower() in ("image", "video"):
+        query = query.filter(Media.media_type == media_type.strip().lower())
+
+    if user_id is not None:
+        query = query.filter(Archive.user_id == user_id)
+
+    if favorite_only:
+        query = query.filter(Archive.is_favorite.is_(True))
+
+    if author and author.strip():
+        needle = f"%{author.strip().lstrip('@')}%"
+        query = query.filter(
+            Archive.user.has(
+                or_(
+                    User.username.ilike(needle),
+                    User.display_name.ilike(needle),
+                    User.profile_history.any(
+                        or_(
+                            UserProfileHistory.username.ilike(needle),
+                            UserProfileHistory.display_name.ilike(needle),
+                        )
+                    ),
+                )
+            )
+        )
+
+    if tag and tag.strip():
+        tag_needle = f"%{tag.strip().lstrip('#')}%"
+        query = query.filter(Archive.tags.any(Tag.name.ilike(tag_needle)))
+
+    return query
+
+
+def count_gallery_media(
+    db: Session,
+    *,
+    media_type: str | None = None,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+    favorite_only: bool = False,
+) -> int:
+    return _gallery_base_query(
+        db,
+        media_type=media_type,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
+    ).count()
+
+
+def list_gallery_media(
+    db: Session,
+    *,
+    media_type: str | None = None,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+    favorite_only: bool = False,
+    limit: int = 40,
+    offset: int = 0,
+) -> list[dict]:
+    rows = (
+        _gallery_base_query(
+            db,
+            media_type=media_type,
+            author=author,
+            user_id=user_id,
+            tag=tag,
+            favorite_only=favorite_only,
+        )
+        .options(selectinload(Media.archive).selectinload(Archive.user))
+        .order_by(
+            Archive.tweet_created_at.is_(None).asc(),
+            Archive.tweet_created_at.desc(),
+            Archive.id.desc(),
+            Media.id.asc(),
+        )
+        .offset(max(0, offset))
+        .limit(min(max(1, limit), 200))
+        .all()
+    )
+    return [
+        {
+            "id": m.id,
+            "archive_id": m.archive_id,
+            "filename": m.filename,
+            "file_path": m.file_path,
+            "thumbnail_path": m.thumbnail_path,
+            "media_type": m.media_type,
+            "width": m.width,
+            "height": m.height,
+            "size": m.size,
+            "sha256": m.sha256,
+            "spoiler": m.spoiler,
+            "tweet_created_at": m.archive.tweet_created_at,
+            "saved_at": m.archive.saved_at,
+            "archive_content": m.archive.content,
+            "is_favorite": m.archive.is_favorite,
+            "user": m.archive.user,
+        }
+        for m in rows
+    ]
 
 
 def export_vault_bundle(db: Session) -> dict:
@@ -868,6 +1090,8 @@ def export_vault_bundle(db: Session) -> dict:
                 "content": a.content,
                 "tweet_created_at": _iso(a.tweet_created_at),
                 "saved_at": _iso(a.saved_at),
+                "is_favorite": bool(a.is_favorite),
+                "is_pinned": bool(a.is_pinned),
                 "tags": [t.name for t in a.tags],
                 "media": [
                     {
@@ -947,3 +1171,188 @@ def find_duplicate_media_groups(db: Session) -> list[dict]:
         for digest, items in grouped.items()
         if len(items) > 1
     ]
+
+
+def _parse_optional_iso(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return _normalize_dt(dt)
+    except ValueError:
+        return None
+
+
+def restore_vault_bundle(db: Session, bundle: dict) -> dict:
+    """Idempotently restore users, profile history, tags, archives, media metadata, and comments."""
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("archives"), list):
+        raise ValueError("Invalid backup format: missing 'archives' array")
+
+    summary = {
+        "users_created": 0,
+        "users_reused": 0,
+        "archives_created": 0,
+        "archives_skipped": 0,
+        "tags_created": 0,
+        "comments_created": 0,
+        "media_records_created": 0,
+        "errors": [],
+    }
+
+    existing_tag_names = {t.name for t in db.query(Tag).all()}
+    for t_item in bundle.get("tags") or []:
+        name = (t_item.get("name") if isinstance(t_item, dict) else str(t_item)).strip().lstrip("#")
+        if name and name not in existing_tag_names:
+            db.add(Tag(name=name, created_at=_parse_optional_iso(t_item.get("created_at") if isinstance(t_item, dict) else None) or utcnow()))
+            existing_tag_names.add(name)
+            summary["tags_created"] += 1
+    db.flush()
+
+    for u_item in bundle.get("users") or []:
+        if not isinstance(u_item, dict):
+            continue
+        tid = str(u_item.get("twitter_id") or "").strip()
+        uname = str(u_item.get("username") or "").strip().lstrip("@")
+        if not tid or not uname:
+            continue
+        existing_u = db.query(User).filter(User.twitter_id == tid).first()
+        if existing_u is None:
+            user = User(
+                twitter_id=tid,
+                username=uname,
+                display_name=(str(u_item.get("display_name") or "").strip() or None),
+                avatar_path=u_item.get("avatar_path"),
+                avatar_source_url=u_item.get("avatar_source_url"),
+            )
+            db.add(user)
+            db.flush()
+            summary["users_created"] += 1
+        else:
+            user = existing_u
+            summary["users_reused"] += 1
+
+        # Restore any missing profile history snapshots
+        existing_snaps = {
+            (h.username, h.display_name, h.avatar_path)
+            for h in db.query(UserProfileHistory).filter(UserProfileHistory.user_id == user.id).all()
+        }
+        hist_list = u_item.get("profile_history") or []
+        for h_item in reversed(hist_list):
+            if not isinstance(h_item, dict):
+                continue
+            h_uname = str(h_item.get("username") or "").strip().lstrip("@")
+            if not h_uname:
+                continue
+            h_disp = str(h_item.get("display_name") or "").strip() or None
+            h_av = h_item.get("avatar_path")
+            key = (h_uname, h_disp, h_av)
+            if key not in existing_snaps:
+                db.add(
+                    UserProfileHistory(
+                        user_id=user.id,
+                        username=h_uname,
+                        display_name=h_disp,
+                        avatar_path=h_av,
+                        recorded_at=_parse_optional_iso(h_item.get("recorded_at")) or utcnow(),
+                    )
+                )
+                existing_snaps.add(key)
+        record_user_profile_snapshot_in_tx(db, user)
+
+    db.flush()
+
+    for idx, a_item in enumerate(bundle.get("archives") or []):
+        if not isinstance(a_item, dict):
+            summary["errors"].append(f"Archive entry #{idx + 1} is not an object")
+            continue
+        url = str(a_item.get("url") or "").strip()
+        tid = str(a_item.get("tweet_id") or "").strip() or extract_tweet_id(url)
+        twitter_id = str(a_item.get("twitter_id") or "").strip()
+        username = str(a_item.get("username") or "").strip().lstrip("@")
+        if not url or not twitter_id or not username:
+            summary["errors"].append(f"Archive entry #{idx + 1} missing required url/twitter_id/username")
+            continue
+
+        if find_existing_archive(db, url=url, tweet_id=tid) is not None:
+            summary["archives_skipped"] += 1
+            continue
+
+        user = get_or_create_user(
+            db,
+            twitter_id=twitter_id,
+            username=username,
+            display_name=(str(a_item.get("display_name") or "").strip() or None),
+        )
+        arch = Archive(
+            url=url,
+            tweet_id=tid,
+            user_id=user.id,
+            content=str(a_item.get("content") or ""),
+            tweet_created_at=_parse_optional_iso(a_item.get("tweet_created_at")),
+            saved_at=_parse_optional_iso(a_item.get("saved_at")) or utcnow(),
+            is_favorite=bool(a_item.get("is_favorite", False)),
+            is_pinned=bool(a_item.get("is_pinned", False)),
+        )
+        db.add(arch)
+        db.flush()
+        summary["archives_created"] += 1
+
+        for raw_tag in a_item.get("tags") or []:
+            tname = (raw_tag.get("name") if isinstance(raw_tag, dict) else str(raw_tag)).strip().lstrip("#")
+            if tname:
+                if tname not in existing_tag_names:
+                    summary["tags_created"] += 1
+                    existing_tag_names.add(tname)
+                _link_tag_in_tx(db, arch.id, tname)
+
+        for m_item in a_item.get("media") or []:
+            if not isinstance(m_item, dict) or not m_item.get("file_path"):
+                continue
+            db.add(
+                Media(
+                    archive_id=arch.id,
+                    filename=str(m_item.get("filename") or "media"),
+                    file_path=str(m_item["file_path"]),
+                    thumbnail_path=m_item.get("thumbnail_path"),
+                    media_type=str(m_item.get("media_type") or "image"),
+                    width=m_item.get("width"),
+                    height=m_item.get("height"),
+                    size=m_item.get("size"),
+                    sha256=m_item.get("sha256"),
+                    spoiler=bool(m_item.get("spoiler", True)),
+                )
+            )
+            summary["media_records_created"] += 1
+
+        for c_item in a_item.get("comments") or []:
+            if not isinstance(c_item, dict):
+                continue
+            ctext = str(c_item.get("content") or "").strip()
+            if not ctext:
+                continue
+            cmt = Comment(
+                archive_id=arch.id,
+                content=ctext,
+                created_at=_parse_optional_iso(c_item.get("created_at")) or utcnow(),
+                updated_at=_parse_optional_iso(c_item.get("updated_at")) or utcnow(),
+            )
+            db.add(cmt)
+            db.flush()
+            summary["comments_created"] += 1
+            for ch_item in c_item.get("history") or []:
+                if not isinstance(ch_item, dict):
+                    continue
+                ch_text = str(ch_item.get("content") or "").strip()
+                if ch_text:
+                    db.add(
+                        CommentHistory(
+                            comment_id=cmt.id,
+                            content=ch_text,
+                            created_at=_parse_optional_iso(ch_item.get("created_at")) or utcnow(),
+                        )
+                    )
+
+        sync_archive_fts_in_tx(db, arch.id, arch.content)
+
+    db.commit()
+    return summary

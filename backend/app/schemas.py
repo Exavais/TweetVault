@@ -177,6 +177,8 @@ class ArchiveUpdate(BaseModel):
     content: str | None = None
     tweet_created_at: datetime | None = None
     clear_tweet_created_at: bool = False
+    is_favorite: bool | None = None
+    is_pinned: bool | None = None
 
 
 class ArchiveCreate(BaseModel):
@@ -240,6 +242,53 @@ class ArchiveImport(ArchiveCreate):
     tags: list[str] = Field(default_factory=list)
     comments: list[str] = Field(default_factory=list)
     media: list[ImportMediaItem] = Field(default_factory=list)
+    is_favorite: bool = False
+    is_pinned: bool = False
+
+
+class ImportFromUrlRequest(BaseModel):
+    url: str = Field(..., min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    comments: list[str] = Field(default_factory=list)
+    spoiler: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def clean_url(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("url must not be empty")
+        return cleaned
+
+
+class GalleryMediaItem(BaseModel):
+    id: int
+    archive_id: int
+    filename: str
+    file_path: str
+    thumbnail_path: str | None = None
+    media_type: str
+    width: int | None = None
+    height: int | None = None
+    size: int | None = None
+    sha256: str | None = None
+    spoiler: bool = True
+    tweet_created_at: datetime | None = None
+    saved_at: datetime
+    archive_content: str = ""
+    is_favorite: bool = False
+    user: UserResponse
+
+
+class BackupRestoreResponse(BaseModel):
+    users_created: int = 0
+    users_reused: int = 0
+    archives_created: int = 0
+    archives_skipped: int = 0
+    tags_created: int = 0
+    comments_created: int = 0
+    media_records_created: int = 0
+    errors: list[str] = Field(default_factory=list)
 
 
 class TweetPreviewRequest(BaseModel):
@@ -289,6 +338,8 @@ class ArchiveResponse(BaseModel):
     content: str
     tweet_created_at: datetime | None = None
     saved_at: datetime
+    is_favorite: bool = False
+    is_pinned: bool = False
     media: list[MediaResponse] = Field(default_factory=list)
     tags: list[TagResponse] = Field(default_factory=list)
 

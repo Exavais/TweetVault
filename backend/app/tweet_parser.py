@@ -223,6 +223,29 @@ def _extract_fxtwitter_media(media_block: object) -> list[ParsedMediaCandidate]:
     return results
 
 
+def _expand_fxtwitter_text(tweet: dict) -> str:
+    """Return tweet text with t.co short URLs expanded via raw_text.facets when available."""
+    raw_text_block = tweet.get("raw_text")
+    if isinstance(raw_text_block, dict) and isinstance(raw_text_block.get("text"), str):
+        text = raw_text_block["text"]
+        facets = raw_text_block.get("facets")
+        if isinstance(facets, list):
+            for facet in facets:
+                if not isinstance(facet, dict):
+                    continue
+                if facet.get("type") == "url":
+                    orig = facet.get("original")
+                    repl = facet.get("replacement")
+                    if isinstance(orig, str) and orig and isinstance(repl, str) and repl:
+                        text = text.replace(orig, repl)
+                elif facet.get("type") == "media":
+                    orig = facet.get("original")
+                    if isinstance(orig, str) and orig:
+                        text = text.replace(orig, "")
+        return text.strip()
+    return str(tweet.get("text") or "").strip()
+
+
 def parse_with_fxtwitter(username_hint: str, tweet_id: str) -> ParsedTweetData:
     endpoint = f"https://api.fxtwitter.com/{urllib.parse.quote(username_hint)}/status/{tweet_id}"
     data = _fetch_json(endpoint)
@@ -243,7 +266,7 @@ def parse_with_fxtwitter(username_hint: str, tweet_id: str) -> ParsedTweetData:
     display_name = str(author.get("name") or "").strip() or None
     avatar_url = str(author.get("avatar_url") or "").strip() or None
 
-    content = str(tweet.get("text") or "").strip()
+    content = _expand_fxtwitter_text(tweet)
     created_at = _parse_datetime_flexible(
         tweet.get("created_timestamp") or tweet.get("created_at")
     )
@@ -314,6 +337,16 @@ def parse_with_syndication(username_hint: str, tweet_id: str) -> ParsedTweetData
         avatar_url = avatar_url.replace("_normal.", "_400x400.")
 
     content = str(data.get("text") or "").strip()
+    entities = data.get("entities") if isinstance(data.get("entities"), dict) else {}
+    entity_urls = entities.get("urls")
+    if isinstance(entity_urls, list):
+        for uitem in entity_urls:
+            if not isinstance(uitem, dict):
+                continue
+            short_u = uitem.get("url")
+            expanded_u = uitem.get("expanded_url")
+            if isinstance(short_u, str) and short_u and isinstance(expanded_u, str) and expanded_u:
+                content = content.replace(short_u, expanded_u)
     created_at = _parse_datetime_flexible(data.get("created_at"))
     possibly_sensitive = bool(data.get("possibly_sensitive", False))
 
@@ -323,6 +356,9 @@ def parse_with_syndication(username_hint: str, tweet_id: str) -> ParsedTweetData
         for item in details:
             if not isinstance(item, dict):
                 continue
+            short_media_u = item.get("url")
+            if isinstance(short_media_u, str) and short_media_u:
+                content = content.replace(short_media_u, "").strip()
             mtype = str(item.get("type") or "").lower()
             orig = item.get("original_info") if isinstance(item.get("original_info"), dict) else {}
             width = orig.get("width") if isinstance(orig.get("width"), int) else None

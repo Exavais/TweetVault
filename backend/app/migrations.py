@@ -49,7 +49,11 @@ def run_startup_migrations(engine: Engine) -> None:
     media_cols = {c["name"] for c in insp.get_columns("media")} if "media" in tables else set()
     user_cols = {c["name"] for c in insp.get_columns("users")} if "users" in tables else set()
 
-    if "archives" in tables and "tweet_id" not in archive_cols:
+    if "archives" in tables and (
+        "tweet_id" not in archive_cols
+        or "is_favorite" not in archive_cols
+        or "is_pinned" not in archive_cols
+    ):
         needs_backup = True
     if "media" in tables and (
         "width" not in media_cols
@@ -64,10 +68,18 @@ def run_startup_migrations(engine: Engine) -> None:
         _backup_sqlite_if_needed(engine)
 
     with engine.begin() as conn:
-        # 1. Archives: add tweet_id column and unique index
+        # 1. Archives: add tweet_id, is_favorite, is_pinned columns and unique index
         if "archives" in tables:
             if "tweet_id" not in archive_cols:
                 conn.execute(text("ALTER TABLE archives ADD COLUMN tweet_id VARCHAR"))
+            if "is_favorite" not in archive_cols:
+                conn.execute(
+                    text("ALTER TABLE archives ADD COLUMN is_favorite BOOLEAN NOT NULL DEFAULT 0")
+                )
+            if "is_pinned" not in archive_cols:
+                conn.execute(
+                    text("ALTER TABLE archives ADD COLUMN is_pinned BOOLEAN NOT NULL DEFAULT 0")
+                )
             rows = conn.execute(
                 text("SELECT id, url, tweet_id FROM archives WHERE tweet_id IS NULL")
             ).fetchall()
@@ -223,3 +235,22 @@ def run_startup_migrations(engine: Engine) -> None:
                     ")"
                 )
             )
+
+        # 6. SQLite FTS5 full-text search index for archives
+        if "archives" in tables:
+            try:
+                conn.execute(
+                    text(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS archives_fts "
+                        "USING fts5(archive_id UNINDEXED, content, tokenize='trigram')"
+                    )
+                )
+                conn.execute(text("DELETE FROM archives_fts"))
+                conn.execute(
+                    text(
+                        "INSERT INTO archives_fts (archive_id, content) "
+                        "SELECT id, COALESCE(content, '') FROM archives"
+                    )
+                )
+            except Exception:
+                logger.warning("SQLite FTS5 initialization skipped; falling back to ILIKE", exc_info=True)

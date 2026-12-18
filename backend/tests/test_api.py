@@ -1033,6 +1033,170 @@ class TweetVaultAPITestCase(unittest.TestCase):
         self.assertEqual(lk_miss, {"exists": False, "archive_id": None})
         self.assertEqual(self.client.get("/api/archives/lookup").status_code, 400)
 
+    def test_phase3_fts5_favorite_pin_gallery_tco_batch_and_restore(self):
+        import app.tweet_parser as parser_mod
+
+        # 1. t.co expansion in FxTwitter & Syndication parsers
+        fx_with_tco = {
+            "code": 200,
+            "tweet": {
+                "id": "900111",
+                "text": "Check https://t.co/abc123 now",
+                "raw_text": {
+                    "text": "Check https://t.co/abc123 now https://t.co/med999",
+                    "facets": [
+                        {"type": "url", "original": "https://t.co/abc123", "replacement": "https://example.org/docs"},
+                        {"type": "media", "original": "https://t.co/med999"},
+                    ],
+                },
+                "author": {"id": "u_tco", "screen_name": "tcouser", "name": "Tco User"},
+            },
+        }
+        with patch.object(parser_mod, "_fetch_json", return_value=fx_with_tco):
+            prev = self.client.post(
+                "/api/import/preview",
+                json_body={"url": "https://x.com/tcouser/status/900111"},
+            ).json()
+            self.assertEqual(prev["content"], "Check https://example.org/docs now")
+
+            # Also verify one-step /api/import/from-url
+            imp = self.client.post(
+                "/api/import/from-url",
+                json_body={
+                    "url": "https://x.com/tcouser/status/900111",
+                    "tags": ["Docs"],
+                    "spoiler": True,
+                },
+            )
+            self.assertEqual(imp.status_code, 200)
+            self.assertEqual(imp.json()["content"], "Check https://example.org/docs now")
+            # Duplicate via from-url returns 409
+            dup = self.client.post(
+                "/api/import/from-url",
+                json_body={"url": "https://x.com/tcouser/status/900111"},
+            )
+            self.assertEqual(dup.status_code, 409)
+
+        # 2. Favorite, Pin, FTS5 multi-keyword (EN + CJK + short token), and Gallery
+        a1 = self.client.post(
+            "/api/archives/import",
+            json_body={
+                "url": "https://x.com/dev/status/91001",
+                "twitter_id": "p3_u1",
+                "username": "dev1",
+                "content": "Building a local FastAPI AI personal archive 个人归档系统 with React Carousel",
+                "tweet_created_at": "2026-01-01T00:00:00Z",
+                "tags": ["Art"],
+                "comments": ["Note v1"],
+            },
+        ).json()
+        a2 = self.client.post(
+            "/api/archives/import",
+            json_body={
+                "url": "https://x.com/dev/status/91002",
+                "twitter_id": "p3_u1",
+                "username": "dev1",
+                "content": "Second post without carousel",
+                "tweet_created_at": "2026-09-01T00:00:00Z",
+            },
+        ).json()
+
+        # Upload image to a1 and video to a2
+        self.client.post(
+            f"/api/archives/{a1['id']}/media/upload",
+            files={"file": ("art.png", make_png_bytes(100, 80), "image/png")},
+        )
+        self.client.post(
+            f"/api/archives/{a2['id']}/media/upload",
+            files={"file": ("clip.mp4", make_mp4_header_bytes(), "video/mp4")},
+        )
+
+        # Pin and favorite the older post a1 -> must appear FIRST in timeline
+        patched = self.client.patch(
+            f"/api/archives/{a1['id']}",
+            json_body={"is_favorite": True, "is_pinned": True},
+        )
+        self.assertEqual(patched.status_code, 200)
+        self.assertTrue(patched.json()["is_favorite"])
+        self.assertTrue(patched.json()["is_pinned"])
+
+        tl_all = self.client.get("/api/timeline").json()
+        self.assertEqual(tl_all[0]["id"], a1["id"])
+        tl_fav = self.client.get("/api/timeline", params={"favorite_only": "true"}).json()
+        self.assertEqual([x["id"] for x in tl_fav], [a1["id"]])
+
+        # FTS5 multi-keyword (out-of-order English + short 2-char token + CJK substring)
+        s_multi = self.client.get("/api/search", params={"keyword": "carousel fastapi AI"}).json()
+        self.assertEqual([x["id"] for x in s_multi], [a1["id"]])
+        s_cjk = self.client.get("/api/search", params={"keyword": "归档系统"}).json()
+        self.assertEqual([x["id"] for x in s_cjk], [a1["id"]])
+        s_fav = self.client.get("/api/search", params={"favorite_only": "true"}).json()
+        self.assertEqual([x["id"] for x in s_fav], [a1["id"]])
+
+        # FTS5 stays in sync after editing archive content
+        self.client.patch(
+            f"/api/archives/{a2['id']}",
+            json_body={"content": "Updated with QuantumWidget keyword"},
+        )
+        s_upd = self.client.get("/api/search", params={"keyword": "QuantumWidget"}).json()
+        self.assertEqual([x["id"] for x in s_upd], [a2["id"]])
+
+        # Gallery pagination & filters
+        g_all = self.client.get("/api/gallery")
+        self.assertEqual(g_all.status_code, 200)
+        self.assertEqual(g_all.headers.get("x-total-count"), "2")
+        g_img = self.client.get("/api/gallery", params={"media_type": "image", "favorite_only": "true"})
+        self.assertEqual(g_img.headers.get("x-total-count"), "1")
+        self.assertEqual(g_img.json()[0]["archive_id"], a1["id"])
+        g_vid = self.client.get("/api/gallery", params={"media_type": "video"})
+        self.assertEqual(g_vid.headers.get("x-total-count"), "1")
+        self.assertEqual(g_vid.json()[0]["archive_id"], a2["id"])
+
+        # 3. Export -> wipe DB -> idempotent restore via POST /api/backup/restore
+        # Edit comment on a1 so comment_history is non-empty in backup
+        cid = self.client.get(f"/api/archives/{a1['id']}/comments").json()[0]["id"]
+        self.client.patch(f"/api/comments/{cid}", json_body={"content": "Note v2"})
+
+        backup_bytes = self.client.get("/api/export/json").content
+
+        # Wipe database cleanly
+        self.db_mod.Base.metadata.drop_all(bind=self.engine)
+        self.db_mod.Base.metadata.create_all(bind=self.engine)
+        self.assertEqual(len(self.client.get("/api/archives").json()), 0)
+
+        # First restore recreates everything
+        res1 = self.client.post(
+            "/api/backup/restore",
+            files={"file": ("backup.json", backup_bytes, "application/json")},
+        )
+        self.assertEqual(res1.status_code, 200)
+        summary1 = res1.json()
+        self.assertEqual(summary1["archives_created"], 3)
+        self.assertEqual(summary1["archives_skipped"], 0)
+        self.assertEqual(summary1["media_records_created"], 2)
+        self.assertEqual(summary1["comments_created"], 1)
+
+        # Restored favorite/pin, FTS5 search, and comment history all work
+        restored_fav = self.client.get("/api/timeline", params={"favorite_only": "true"}).json()
+        self.assertEqual(len(restored_fav), 1)
+        self.assertTrue(restored_fav[0]["is_pinned"])
+        self.assertEqual(
+            len(self.client.get("/api/search", params={"keyword": "QuantumWidget"}).json()),
+            1,
+        )
+        restored_cmts = self.client.get(f"/api/archives/{restored_fav[0]['id']}/comments").json()
+        self.assertEqual(restored_cmts[0]["content"], "Note v2")
+        self.assertEqual(len(restored_cmts[0]["history"]), 1)
+
+        # Second restore is 100% idempotent
+        res2 = self.client.post(
+            "/api/backup/restore",
+            files={"file": ("backup.json", backup_bytes, "application/json")},
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["archives_created"], 0)
+        self.assertEqual(res2.json()["archives_skipped"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

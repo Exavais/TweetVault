@@ -2,6 +2,9 @@ import os
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = BACKEND_DIR.parent
+FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+SERVE_FRONTEND = os.getenv("SERVE_FRONTEND", "0").strip().lower() in ("1", "true", "yes")
 STORAGE_DIR = BACKEND_DIR / "storage"
 MEDIA_DIR = STORAGE_DIR / "media"
 AVATAR_DIR = STORAGE_DIR / "avatars"

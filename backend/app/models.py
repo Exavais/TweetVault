@@ -93,6 +93,8 @@ class Archive(Base):
     content = Column(Text, nullable=False, default="")
     tweet_created_at = Column(UTCDateTime, nullable=True, index=True)
     saved_at = Column(UTCDateTime, nullable=False, default=utcnow)
+    is_favorite = Column(Boolean, nullable=False, default=False, index=True)
+    is_pinned = Column(Boolean, nullable=False, default=False, index=True)
 
     user = relationship("User", back_populates="archives")
     media = relationship(

@@ -6,6 +6,7 @@ import logging
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -13,8 +14,10 @@ from . import crud, storage as storage_mod
 from .config import (
     CORS_ORIGINS,
     EXTENSION_CORS_REGEX,
+    FRONTEND_DIST_DIR,
     MAX_MEDIA_PER_ARCHIVE,
     MEDIA_DOWNLOAD_CONCURRENCY,
+    SERVE_FRONTEND,
     STORAGE_DIR,
     ensure_storage_dirs,
 )
@@ -26,10 +29,14 @@ from .schemas import (
     ArchiveImport,
     ArchiveResponse,
     ArchiveUpdate,
+    BackupRestoreResponse,
     CommentCreate,
     CommentHistoryResponse,
     CommentResponse,
     CommentUpdate,
+    GalleryMediaItem,
+    ImportFromUrlRequest,
+    ImportMediaItem,
     MediaResponse,
     MediaSpoilerUpdate,
     PreviewMediaItem,
@@ -108,6 +115,8 @@ app.mount(
 
 @app.get("/")
 def root():
+    if SERVE_FRONTEND and (FRONTEND_DIST_DIR / "index.html").is_file():
+        return FileResponse(FRONTEND_DIST_DIR / "index.html")
     return {"status": "running", "service": "TweetVault API", "version": "0.2.0"}
 
 
@@ -500,6 +509,8 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
             tag_names=payload.tags,
             comment_texts=payload.comments,
             media_records=media_records,
+            is_favorite=payload.is_favorite,
+            is_pinned=payload.is_pinned,
         )
     except crud.DuplicateArchiveError as exc:
         for path in saved_files:
@@ -517,6 +528,56 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
         raise
 
     return archive
+
+
+@app.post("/api/import/from-url", response_model=ArchiveResponse)
+def import_archive_from_url(payload: ImportFromUrlRequest, db: Session = Depends(get_db)):
+    """One-step parse + download + save for batch URL import queues."""
+    try:
+        canonical_url, _username_hint, tweet_id = parse_tweet_url(payload.url)
+    except TweetURLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    existing = crud.find_existing_archive(db, url=canonical_url, tweet_id=tweet_id)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Tweet is already archived",
+                "existing_archive_id": existing.id,
+            },
+        )
+
+    try:
+        parsed = fetch_tweet_metadata(payload.url)
+    except TweetURLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TweetNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TweetParserError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    import_payload = ArchiveImport(
+        url=parsed.url,
+        tweet_id=parsed.tweet_id,
+        twitter_id=parsed.twitter_id,
+        username=parsed.username,
+        display_name=parsed.display_name,
+        avatar_url=parsed.avatar_url,
+        content=parsed.content,
+        tweet_created_at=parsed.tweet_created_at,
+        tags=payload.tags,
+        comments=payload.comments,
+        media=[
+            ImportMediaItem(
+                url=m.url,
+                spoiler=payload.spoiler,
+                thumbnail_url=m.thumbnail_url,
+            )
+            for m in parsed.media[:MAX_MEDIA_PER_ARCHIVE]
+        ],
+    )
+    return import_archive(import_payload, db)
 
 
 @app.get("/api/archives", response_model=list[ArchiveResponse])
@@ -565,6 +626,8 @@ def update_archive(
         content=payload.content,
         tweet_created_at=payload.tweet_created_at,
         clear_tweet_created_at=payload.clear_tweet_created_at,
+        is_favorite=payload.is_favorite,
+        is_pinned=payload.is_pinned,
     )
     if archive is None:
         raise HTTPException(status_code=404, detail="Archive not found")
@@ -775,6 +838,7 @@ def search(
     comment: str | None = None,
     media_type: str | None = None,
     has_media: bool | None = None,
+    favorite_only: bool = False,
     tweet_start: datetime | None = None,
     tweet_end: datetime | None = None,
     saved_start: datetime | None = None,
@@ -790,6 +854,7 @@ def search(
         comment=comment,
         media_type=media_type,
         has_media=has_media,
+        favorite_only=favorite_only,
         tweet_start=tweet_start,
         tweet_end=tweet_end,
         saved_start=saved_start,
@@ -803,17 +868,58 @@ def timeline(
     author: str | None = None,
     user_id: int | None = None,
     tag: str | None = None,
+    favorite_only: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    total = crud.count_timeline(db, author=author, user_id=user_id, tag=tag)
+    total = crud.count_timeline(
+        db,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
+    )
     response.headers["X-Total-Count"] = str(total)
     return crud.get_timeline(
         db,
         author=author,
         user_id=user_id,
         tag=tag,
+        favorite_only=favorite_only,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/gallery", response_model=list[GalleryMediaItem])
+def gallery(
+    response: Response,
+    media_type: str | None = None,
+    author: str | None = None,
+    user_id: int | None = None,
+    tag: str | None = None,
+    favorite_only: bool = False,
+    limit: int = Query(default=40, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    total = crud.count_gallery_media(
+        db,
+        media_type=media_type,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return crud.list_gallery_media(
+        db,
+        media_type=media_type,
+        author=author,
+        user_id=user_id,
+        tag=tag,
+        favorite_only=favorite_only,
         limit=limit,
         offset=offset,
     )
@@ -888,3 +994,48 @@ def cleanup_storage_orphans(db: Session = Depends(get_db)):
         freed_bytes=freed_bytes,
         deleted_paths=deleted_paths,
     )
+
+
+@app.post("/api/backup/restore", response_model=BackupRestoreResponse)
+def restore_backup_json(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    raw = file.file.read(50 * 1024 * 1024 + 1)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded backup file is empty")
+    if len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Backup file exceeds 50 MB limit")
+    try:
+        bundle = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON backup file: {exc}") from exc
+
+    try:
+        summary = crud.restore_vault_bundle(db, bundle)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return summary
+
+
+# ---- Optional Single-Process Frontend Hosting ----
+
+if SERVE_FRONTEND and (FRONTEND_DIST_DIR / "index.html").is_file():
+    _assets_dir = FRONTEND_DIST_DIR / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if (
+            full_path.startswith("api/")
+            or full_path == "api"
+            or full_path.startswith("storage/")
+            or full_path in ("docs", "redoc", "openapi.json")
+        ):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (FRONTEND_DIST_DIR / full_path).resolve()
+        dist_root = FRONTEND_DIST_DIR.resolve()
+        if dist_root in candidate.parents and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST_DIR / "index.html")
