@@ -1024,6 +1024,15 @@ class TweetVaultAPITestCase(unittest.TestCase):
         self.assertEqual(len(a1_exported["comments"][0]["history"]), 2)
         self.assertEqual(a1_exported["media"][0]["sha256"], m1["sha256"])
 
+        # 7. Local-only archive lookup endpoint (used by browser extension for locked tweets)
+        lk_hit = self.client.get("/api/archives/lookup", params={"tweet_id": "81001"}).json()
+        self.assertEqual(lk_hit, {"exists": True, "archive_id": a1["id"]})
+        lk_url = self.client.get("/api/archives/lookup", params={"url": "https://x.com/i/status/81002"}).json()
+        self.assertEqual(lk_url, {"exists": True, "archive_id": a2["id"]})
+        lk_miss = self.client.get("/api/archives/lookup", params={"tweet_id": "9999999999"}).json()
+        self.assertEqual(lk_miss, {"exists": False, "archive_id": None})
+        self.assertEqual(self.client.get("/api/archives/lookup").status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

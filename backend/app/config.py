@@ -48,6 +48,12 @@ _raw_origins = os.getenv(
     "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
 )
 CORS_ORIGINS = [origin.strip() for origin in _raw_origins.split(",") if origin.strip()]
+ALLOW_EXTENSION_CORS = os.getenv("ALLOW_EXTENSION_CORS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+)
+EXTENSION_CORS_REGEX = r"^chrome-extension://[a-z]{32}$" if ALLOW_EXTENSION_CORS else None
 
 
 def ensure_storage_dirs() -> None:

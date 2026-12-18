@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from . import crud, storage as storage_mod
 from .config import (
     CORS_ORIGINS,
+    EXTENSION_CORS_REGEX,
     MAX_MEDIA_PER_ARCHIVE,
     MEDIA_DOWNLOAD_CONCURRENCY,
     STORAGE_DIR,
@@ -91,6 +92,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    allow_origin_regex=EXTENSION_CORS_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -520,6 +522,27 @@ def import_archive(payload: ArchiveImport, db: Session = Depends(get_db)):
 @app.get("/api/archives", response_model=list[ArchiveResponse])
 def list_archives(db: Session = Depends(get_db)):
     return crud.get_archives(db)
+
+
+@app.get("/api/archives/lookup")
+def lookup_archive(
+    tweet_id: str | None = None,
+    url: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Local-only duplicate check by tweet_id or URL (never makes outbound network requests)."""
+    cleaned_tid = (tweet_id or "").strip() or extract_tweet_id(url)
+    cleaned_url = (url or "").strip()
+    if not cleaned_tid and not cleaned_url:
+        raise HTTPException(status_code=400, detail="Provide tweet_id or url")
+    existing = crud.find_existing_archive(
+        db,
+        url=cleaned_url or f"__unused__{cleaned_tid}",
+        tweet_id=cleaned_tid,
+    )
+    if existing is None:
+        return {"exists": False, "archive_id": None}
+    return {"exists": True, "archive_id": existing.id}
 
 
 @app.get("/api/archives/{archive_id}", response_model=ArchiveResponse)
