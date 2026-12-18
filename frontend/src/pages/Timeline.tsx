@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { getTimeline } from "../api/archives";
+import { getTimelinePage } from "../api/archives";
 import { extractErrorMessage } from "../api/client";
 import TweetCard from "../components/TweetCard";
 import type { Archive } from "../types/tweet";
+
+const PAGE_SIZE = 20;
 
 export default function Timeline() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -19,29 +21,37 @@ export default function Timeline() {
   const [state, setState] = useState<{
     key: string;
     tweets: Archive[];
+    total: number;
     error: string | null;
   }>({
     key: "",
     tweets: [],
+    total: 0,
     error: null,
   });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    getTimeline({
+    getTimelinePage({
       user_id: userIdFilter,
       author: userIdFilter ? undefined : authorFilter || undefined,
       tag: tagFilter || undefined,
+      limit: PAGE_SIZE,
+      offset: 0,
     })
-      .then((data) => {
+      .then(({ items, total }) => {
         if (!active) return;
-        setState({ key: requestKey, tweets: data, error: null });
+        setState({ key: requestKey, tweets: items, total, error: null });
+        setLoadMoreError(null);
       })
       .catch((err) => {
         if (!active) return;
         setState({
           key: requestKey,
           tweets: [],
+          total: 0,
           error: extractErrorMessage(err, "Failed to load timeline"),
         });
       });
@@ -52,8 +62,42 @@ export default function Timeline() {
   }, [authorFilter, userIdFilter, tagFilter, requestKey]);
 
   const loading = state.key !== requestKey;
-  const { tweets, error } = state;
+  const { tweets, total, error } = state;
   const hasFilter = Boolean(authorFilter || userIdFilter || tagFilter);
+  const hasMore = !loading && tweets.length < total;
+
+  async function handleLoadMore() {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    const activeKey = requestKey;
+    try {
+      const { items, total: nextTotal } = await getTimelinePage({
+        user_id: userIdFilter,
+        author: userIdFilter ? undefined : authorFilter || undefined,
+        tag: tagFilter || undefined,
+        limit: PAGE_SIZE,
+        offset: tweets.length,
+      });
+      setState((prev) => {
+        if (prev.key !== activeKey) return prev;
+        const existingIds = new Set(prev.tweets.map((t) => t.id));
+        const merged = [
+          ...prev.tweets,
+          ...items.filter((t) => !existingIds.has(t.id)),
+        ];
+        return {
+          ...prev,
+          tweets: merged,
+          total: nextTotal,
+        };
+      });
+    } catch (err) {
+      setLoadMoreError(extractErrorMessage(err, "Failed to load more tweets"));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   return (
     <div>
@@ -145,7 +189,48 @@ export default function Timeline() {
           )}
         </div>
       ) : (
-        tweets.map((tweet) => <TweetCard key={tweet.id} tweet={tweet} />)
+        <>
+          {total > 0 && (
+            <div
+              style={{
+                fontSize: 12,
+                color: "var(--text-secondary)",
+                marginBottom: 10,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+              }}
+            >
+              <span>
+                Showing {tweets.length} of {total}{" "}
+                {total === 1 ? "archive" : "archives"}
+              </span>
+            </div>
+          )}
+
+          {tweets.map((tweet) => (
+            <TweetCard key={tweet.id} tweet={tweet} />
+          ))}
+
+          {loadMoreError && (
+            <div className="error-banner">{loadMoreError}</div>
+          )}
+
+          {hasMore && (
+            <div style={{ display: "flex", justifyContent: "center", marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+              >
+                {loadingMore
+                  ? "Loading..."
+                  : `Load more (${total - tweets.length} remaining)`}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

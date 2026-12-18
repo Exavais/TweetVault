@@ -34,6 +34,14 @@ export default function Layout({ children }: LayoutProps) {
               Search
             </NavLink>
             <NavLink
+              to="/library"
+              className={({ isActive }) =>
+                `app-nav-link${isActive ? " active" : ""}`
+              }
+            >
+              Library
+            </NavLink>
+            <NavLink
               to="/import"
               className={({ isActive }) =>
                 `app-nav-link${isActive ? " active" : ""}`

@@ -12,6 +12,7 @@ import {
   getComments,
   getUserProfileHistory,
   removeTag,
+  updateArchive,
   updateComment,
   updateMediaSpoiler,
   uploadMedia,
@@ -22,6 +23,16 @@ import MediaGrid from "../components/MediaGrid";
 import type { Archive, CommentItem, Tag, UserProfileHistoryItem } from "../types/tweet";
 import { formatDateTimeFull } from "../utils/date";
 import { formatBytes, isVideoMedia, MAX_MEDIA_PER_ARCHIVE } from "../utils/media";
+
+function toDatetimeLocalValue(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+    date.getDate()
+  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 export default function ArchiveDetail() {
   const { id } = useParams();
@@ -49,6 +60,15 @@ export default function ArchiveDetail() {
   const [commentBusy, setCommentBusy] = useState(false);
   const [editingCommentId, setEditingCommentId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState("");
+  const [expandedCommentHistory, setExpandedCommentHistory] = useState<
+    Record<number, boolean>
+  >({});
+
+  const [editingArchive, setEditingArchive] = useState(false);
+  const [editArchiveContent, setEditArchiveContent] = useState("");
+  const [editArchiveTime, setEditArchiveTime] = useState("");
+  const [editArchiveBusy, setEditArchiveBusy] = useState(false);
+  const [editArchiveError, setEditArchiveError] = useState<string | null>(null);
 
   const [showMediaPanel, setShowMediaPanel] = useState(false);
   const [mediaBusy, setMediaBusy] = useState(false);
@@ -268,6 +288,37 @@ export default function ArchiveDetail() {
     }
   }
 
+  function startEditArchive() {
+    if (!archive) return;
+    setEditArchiveContent(archive.content || "");
+    setEditArchiveTime(toDatetimeLocalValue(archive.tweet_created_at));
+    setEditArchiveError(null);
+    setEditingArchive(true);
+  }
+
+  async function handleSaveArchiveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!archive || editArchiveBusy) return;
+    setEditArchiveBusy(true);
+    setEditArchiveError(null);
+    try {
+      const trimmedTime = editArchiveTime.trim();
+      const updated = await updateArchive(archive.id, {
+        content: editArchiveContent,
+        tweet_created_at: trimmedTime
+          ? new Date(trimmedTime).toISOString()
+          : null,
+        clear_tweet_created_at: !trimmedTime,
+      });
+      setArchive(updated);
+      setEditingArchive(false);
+    } catch (err) {
+      setEditArchiveError(extractErrorMessage(err, "Failed to update archive"));
+    } finally {
+      setEditArchiveBusy(false);
+    }
+  }
+
   async function handleDeleteArchive() {
     if (
       !archive ||
@@ -375,6 +426,15 @@ export default function ArchiveDetail() {
           <button
             type="button"
             className="btn btn-sm"
+            onClick={() =>
+              editingArchive ? setEditingArchive(false) : startEditArchive()
+            }
+          >
+            {editingArchive ? "Cancel Edit" : "Edit Tweet"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
             onClick={() => setShowMediaPanel((v) => !v)}
           >
             {showMediaPanel ? "Close Media Manager" : "Manage Media"}
@@ -419,10 +479,70 @@ export default function ArchiveDetail() {
           </time>
         </div>
 
-        {archive.content && (
-          <p className="tweet-content" style={{ fontSize: 16 }}>
-            {archive.content}
-          </p>
+        {editingArchive ? (
+          <form onSubmit={handleSaveArchiveEdit} style={{ marginTop: 14 }}>
+            {editArchiveError && (
+              <div className="error-banner">{editArchiveError}</div>
+            )}
+            <div style={{ marginBottom: 12 }}>
+              <label className="field-label" htmlFor="edit-archive-content">
+                Tweet Content
+              </label>
+              <textarea
+                id="edit-archive-content"
+                className="textarea"
+                style={{ minHeight: 110 }}
+                value={editArchiveContent}
+                onChange={(e) => setEditArchiveContent(e.target.value)}
+              />
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <label className="field-label" htmlFor="edit-archive-time">
+                Original Post Time (leave empty for unknown)
+              </label>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  id="edit-archive-time"
+                  className="input"
+                  type="datetime-local"
+                  value={editArchiveTime}
+                  onChange={(e) => setEditArchiveTime(e.target.value)}
+                />
+                {editArchiveTime && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setEditArchiveTime("")}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setEditingArchive(false)}
+                disabled={editArchiveBusy}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={editArchiveBusy}
+              >
+                {editArchiveBusy ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          archive.content && (
+            <p className="tweet-content" style={{ fontSize: 16 }}>
+              {archive.content}
+            </p>
+          )
         )}
 
         {archive.media && archive.media.length > 0 && (
@@ -754,7 +874,23 @@ export default function ArchiveDetail() {
                           {comment.updated_at !== comment.created_at &&
                             ` (edited ${formatDateTimeFull(comment.updated_at)})`}
                         </span>
-                        <div style={{ display: "flex", gap: 6 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {comment.history && comment.history.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                setExpandedCommentHistory((prev) => ({
+                                  ...prev,
+                                  [comment.id]: !prev[comment.id],
+                                }))
+                              }
+                            >
+                              {expandedCommentHistory[comment.id]
+                                ? "Hide History"
+                                : `History (${comment.history.length})`}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -774,6 +910,60 @@ export default function ArchiveDetail() {
                           </button>
                         </div>
                       </div>
+                      {expandedCommentHistory[comment.id] &&
+                        comment.history &&
+                        comment.history.length > 0 && (
+                          <div
+                            style={{
+                              marginTop: 10,
+                              paddingTop: 10,
+                              borderTop: "1px dashed var(--border)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              Previous versions
+                            </div>
+                            {comment.history.map((item) => (
+                              <div
+                                key={item.id}
+                                style={{
+                                  padding: "8px 10px",
+                                  borderRadius: 8,
+                                  background: "var(--surface)",
+                                  border: "1px solid var(--border)",
+                                  fontSize: 13,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    whiteSpace: "pre-wrap",
+                                    wordBreak: "break-word",
+                                  }}
+                                >
+                                  {item.content}
+                                </div>
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    fontSize: 11,
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  Saved at {formatDateTimeFull(item.created_at)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                     </>
                   )}
                 </div>

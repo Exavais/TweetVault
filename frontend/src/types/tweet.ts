@@ -15,6 +15,12 @@ export interface UserProfileHistoryItem {
   recorded_at: string;
 }
 
+export interface UserStats extends User {
+  archive_count: number;
+  history_count: number;
+  previous_usernames: string[];
+}
+
 export interface Media {
   id: number;
   filename: string;
@@ -24,6 +30,7 @@ export interface Media {
   width?: number | null;
   height?: number | null;
   size?: number | null;
+  sha256?: string | null;
   spoiler: boolean;
 }
 
@@ -32,12 +39,30 @@ export interface Tag {
   name: string;
 }
 
+export interface TagStats extends Tag {
+  archive_count: number;
+}
+
+export interface CommentHistoryItem {
+  id: number;
+  comment_id: number;
+  content: string;
+  created_at: string;
+}
+
 export interface CommentItem {
   id: number;
   archive_id: number;
   content: string;
   created_at: string;
   updated_at: string;
+  history?: CommentHistoryItem[];
+}
+
+export interface ArchiveUpdatePayload {
+  content?: string;
+  tweet_created_at?: string | null;
+  clear_tweet_created_at?: boolean;
 }
 
 export interface Archive {
@@ -111,4 +136,32 @@ export interface SearchFilters {
   tweet_end?: string;
   saved_start?: string;
   saved_end?: string;
+}
+
+export interface StorageOrphanFile {
+  path: string;
+  size: number;
+}
+
+export interface DuplicateMediaGroup {
+  sha256: string;
+  count: number;
+  media_ids: number[];
+  filenames: string[];
+}
+
+export interface StorageAudit {
+  total_files: number;
+  total_bytes: number;
+  referenced_files: number;
+  orphan_files: StorageOrphanFile[];
+  orphan_bytes: number;
+  missing_files: string[];
+  duplicate_media_groups: DuplicateMediaGroup[];
+}
+
+export interface StorageCleanupResult {
+  deleted_count: number;
+  freed_bytes: number;
+  deleted_paths: string[];
 }

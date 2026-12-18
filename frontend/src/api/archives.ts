@@ -3,14 +3,34 @@ import type {
   Archive,
   ArchiveCreatePayload,
   ArchiveImportPayload,
+  ArchiveUpdatePayload,
   CommentItem,
   Media,
   SearchFilters,
+  StorageAudit,
+  StorageCleanupResult,
   Tag,
+  TagStats,
   TweetPreviewResponse,
   User,
   UserProfileHistoryItem,
+  UserStats,
 } from "../types/tweet";
+import { API_BASE_URL } from "../utils/media";
+
+export async function getTimelinePage(params?: {
+  author?: string;
+  user_id?: number;
+  tag?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ items: Archive[]; total: number }> {
+  const res = await client.get<Archive[]>("/timeline", { params });
+  const rawTotal = res.headers["x-total-count"];
+  const parsedTotal = rawTotal !== undefined ? Number(rawTotal) : NaN;
+  const total = Number.isFinite(parsedTotal) ? parsedTotal : res.data.length;
+  return { items: res.data, total };
+}
 
 export async function getTimeline(params?: {
   author?: string;
@@ -19,12 +39,20 @@ export async function getTimeline(params?: {
   limit?: number;
   offset?: number;
 }): Promise<Archive[]> {
-  const res = await client.get<Archive[]>("/timeline", { params });
-  return res.data;
+  const { items } = await getTimelinePage(params);
+  return items;
 }
 
 export async function getArchive(id: number): Promise<Archive> {
   const res = await client.get<Archive>(`/archives/${id}`);
+  return res.data;
+}
+
+export async function updateArchive(
+  id: number,
+  payload: ArchiveUpdatePayload
+): Promise<Archive> {
+  const res = await client.patch<Archive>(`/archives/${id}`, payload);
   return res.data;
 }
 
@@ -83,6 +111,20 @@ export async function deleteMedia(mediaId: number): Promise<void> {
 export async function listAllTags(): Promise<Tag[]> {
   const res = await client.get<Tag[]>("/tags");
   return res.data;
+}
+
+export async function listTagStats(): Promise<TagStats[]> {
+  const res = await client.get<TagStats[]>("/tags/stats");
+  return res.data;
+}
+
+export async function renameTag(tagId: number, name: string): Promise<Tag> {
+  const res = await client.patch<Tag>(`/tags/${tagId}`, { name });
+  return res.data;
+}
+
+export async function deleteTagGlobal(tagId: number): Promise<void> {
+  await client.delete(`/tags/${tagId}`);
 }
 
 export async function getArchiveTags(archiveId: number): Promise<Tag[]> {
@@ -145,6 +187,19 @@ export async function listUsers(): Promise<User[]> {
   return res.data;
 }
 
+export async function listUserStats(): Promise<UserStats[]> {
+  const res = await client.get<UserStats[]>("/users/stats");
+  return res.data;
+}
+
+export async function updateUser(
+  userId: number,
+  payload: { username?: string; display_name?: string | null }
+): Promise<User> {
+  const res = await client.patch<User>(`/users/${userId}`, payload);
+  return res.data;
+}
+
 export async function getUserProfileHistory(
   userId: number
 ): Promise<UserProfileHistoryItem[]> {
@@ -162,5 +217,19 @@ export async function uploadUserAvatar(userId: number, file: File): Promise<User
     formData,
     { headers: { "Content-Type": "multipart/form-data" } }
   );
+  return res.data;
+}
+
+export function getExportJsonUrl(): string {
+  return `${API_BASE_URL}/api/export/json`;
+}
+
+export async function auditStorage(): Promise<StorageAudit> {
+  const res = await client.get<StorageAudit>("/storage/audit");
+  return res.data;
+}
+
+export async function cleanupStorageOrphans(): Promise<StorageCleanupResult> {
+  const res = await client.post<StorageCleanupResult>("/storage/cleanup-orphans");
   return res.data;
 }

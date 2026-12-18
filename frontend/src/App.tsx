@@ -2,6 +2,7 @@ import { Link, Route, Routes } from "react-router-dom";
 import Layout from "./components/Layout";
 import ArchiveDetail from "./pages/ArchiveDetail";
 import ImportPage from "./pages/Import";
+import Library from "./pages/Library";
 import Search from "./pages/Search";
 import Timeline from "./pages/Timeline";
 
@@ -12,6 +13,7 @@ export default function App() {
         <Route path="/" element={<Timeline />} />
         <Route path="/archives/:id" element={<ArchiveDetail />} />
         <Route path="/search" element={<Search />} />
+        <Route path="/library" element={<Library />} />
         <Route path="/import" element={<ImportPage />} />
         <Route
           path="*"
